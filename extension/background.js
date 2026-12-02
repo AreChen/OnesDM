@@ -317,9 +317,12 @@ function browserTask(item, download, mediaCapture, originalUrl, config) {
     if (initiatingPage ? shouldSkip({...item,pageUrl:initiatingPage},config) : !capture.directNavigation) return null;
   }
   const filename = typeof download?.filename === 'string' ? download.filename.split(/[\\/]/).pop() : undefined;
+  // Immediate replay can receive a different snapshot than the browser (for
+  // example, a growing log). Verified takeover still checks the original size.
+  const expectedSize = !download || config?.transferPolicy === 'safe' ? knownDownloadSize(item.size) : undefined;
   return {
     url:capture.url, source_url:sourceUrl, suggested_filename:filename || null,
-    expected_size:!isMediaManifest(item) && Number.isSafeInteger(item.size) && item.size > 0 ? item.size : null,
+    expected_size:isMediaManifest(item) ? null : expectedSize ?? null,
     media_type:item.type || null,
     headers:capture.headers,
   };
@@ -391,7 +394,15 @@ chrome.downloads.onCreated.addListener(async download => {
   try {
     await captureReady;
     const config = await settings();
-    const item = { url:download.finalUrl || download.url, pageUrl:download.referrer, size:knownDownloadSize(download.totalBytes), type:download.mime };
+    if (config.enabled !== true) return;
+    const [current] = await chrome.downloads.search({id:download.id});
+    if (!current || current.state !== 'in_progress') return;
+    const item = {
+      url:current.finalUrl || download.finalUrl || download.url,
+      pageUrl:current.referrer || download.referrer,
+      size:knownDownloadSize(current.totalBytes ?? download.totalBytes),
+      type:current.mime || download.mime,
+    };
     if (config.backend !== 'next' && (config.blockedDomains || []).length && !reliablePage(item.pageUrl)) return;
     if (shouldSkip(item,config) || shouldSkip({ ...item, url:download.url },config)) return;
     // Do not issue an extra probe for the new backend: it might consume a
@@ -402,13 +413,14 @@ chrome.downloads.onCreated.addListener(async download => {
         const length = response.headers.get('content-length');
         if (response.ok && length !== null && /^\d+$/.test(length)) item.size = Number(length);
       } catch {}
+      const [afterProbe] = await chrome.downloads.search({id:download.id});
+      if (afterProbe?.state !== 'in_progress') return;
+      item.url = afterProbe.finalUrl || item.url;
+      item.pageUrl = afterProbe.referrer || item.pageUrl;
+      item.size = knownDownloadSize(afterProbe.totalBytes) ?? item.size;
+      item.type = afterProbe.mime || item.type;
+      if (shouldSkip(item,config) || shouldSkip({ ...item, url:download.url },config)) return;
     }
-    const [current] = await chrome.downloads.search({id:download.id});
-    if (!current || current.state !== 'in_progress') return;
-    const currentSize = knownDownloadSize(current.totalBytes);
-    if (currentSize !== undefined) item.size = currentSize;
-    item.url = current.finalUrl || item.url;
-    if (shouldSkip(item,config)) return;
     if (config.backend === 'next') {
       if (!captureEnabled) return;
       const task = browserTask(item,current,undefined,download.url,config);

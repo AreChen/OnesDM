@@ -718,7 +718,7 @@ async fn download_http_with_progress(
         trace.stage(HttpStage::IntegrityCheck);
         return Err(Error::InvalidHttpResponse);
     }
-    let expected_size = request.expected_size.or(range_total);
+    let mut expected_size = request.expected_size.or(range_total);
     let mut digest = probe
         .status()
         .is_success()
@@ -862,6 +862,25 @@ async fn download_http_with_progress(
             }
         }
     } else {
+        let snapshot = if request.expected_size.is_none()
+            && digest.is_none()
+            && let Some(total) = range_total
+        {
+            probe
+                .headers()
+                .get(header::LAST_MODIFIED)
+                .zip(probe.headers().get(header::CONTENT_DISPOSITION))
+                .map(|(modified, attachment)| {
+                    (
+                        probe.url().clone(),
+                        modified.clone(),
+                        attachment.clone(),
+                        total,
+                    )
+                })
+        } else {
+            None
+        };
         let response = if probe.status() == StatusCode::OK {
             probe
         } else if probe.status() == StatusCode::PARTIAL_CONTENT
@@ -882,6 +901,18 @@ async fn download_http_with_progress(
         // A 200 probe is also the full response.
         if trace.details.range_probe_status != Some(200) {
             observe_name(&response);
+        }
+        // An unvalidated attachment can change between GETs. If this is a
+        // new snapshot of the same attachment, validate its own declared length.
+        // A shorter response with the same modification date still fails.
+        if let Some((url, modified, attachment, previous_length)) = snapshot
+            && response.url() == &url
+            && response.headers().get(header::CONTENT_DISPOSITION) == Some(&attachment)
+            && let Some(updated) = response.headers().get(header::LAST_MODIFIED)
+            && let Some(length) = response.content_length()
+            && (updated != modified || length > previous_length)
+        {
+            expected_size = Some(length);
         }
         download_full(
             response,

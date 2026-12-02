@@ -3,7 +3,7 @@ const assert = require('node:assert/strict');
 const vm = require('node:vm');
 const fs = require('node:fs');
 
-function setup({capture=true,method='GET',url='https://files.test/file.zip',finalUrl=url,finalCapture,size=2097152,mime='application/zip',referrer='https://page.test/',initiator,requestType,fetchSite,config={},prepareOk=true,backendAbsent=false,sharedSession={},delayInitialSettings=false,failInitialSettings=false,nativeError}={}) {
+function setup({capture=true,method='GET',url='https://files.test/file.zip',finalUrl=url,finalCapture,size=2097152,initialSize=size,mime='application/zip',referrer='https://page.test/',initiator,requestType,fetchSite,config={},prepareOk=true,backendAbsent=false,sharedSession={},delayInitialSettings=false,failInitialSettings=false,nativeError}={}) {
   const listeners={}, calls=[], nativeAttempts=[], saved={backend:'next',transferPolicy:'immediate',...config};
   let preparedTask;
   if (backendAbsent) delete saved.backend;
@@ -50,7 +50,7 @@ function setup({capture=true,method='GET',url='https://files.test/file.zip',fina
   };
   const ctx={chrome,URL,AbortSignal,crypto:{randomUUID:()=> '00000000-0000-4000-8000-000000000001'},setTimeout,clearTimeout,console,fetch:async()=>({ok:true,headers:{get:()=>null}}),importScripts(...files){for(const file of files)vm.runInContext(fs.readFileSync('extension/'+file,'utf8'),ctx)}};
   vm.createContext(ctx);vm.runInContext(fs.readFileSync('extension/background.js','utf8'),ctx);
-  const download=()=>listeners.download({id:5,url,finalUrl,referrer,totalBytes:size,mime});
+  const download=()=>listeners.download({id:5,url,finalUrl,referrer,totalBytes:initialSize,mime});
   const ready=()=>vm.runInContext('captureReady',ctx);
   const request=(details={})=>listeners.headers({requestId:'abc',method,url,tabId:1,requestHeaders:[{name:'Cookie',value:'session=private'}],...details});
   return {calls,saved,nativeAttempts,task:()=>preparedTask,install:reason=>listeners.installed({reason}),approve:()=>listeners.approve('ndm-next-confirm:5',0),
@@ -76,6 +76,31 @@ function setup({capture=true,method='GET',url='https://files.test/file.zip',fina
 test('new backend stores request before cancel and commits after cancel',async()=>{
   const t=setup();await t.run();assert.deepEqual(t.calls,['prepare','cancel','commit','erase']);
   assert.deepEqual(t.nativeAttempts,[['com.onesdm.host','prepare'],['com.onesdm.host','commit']]);
+  assert.equal(t.task().expected_size,null);
+});
+test('plain HTTP CSV downloads use the current size for the takeover threshold',async()=>{
+  for (const size of [3 * 1024 * 1024, 8 * 1024 * 1024]) {
+    const t=setup({url:'https://files.test/export.csv',mime:'text/csv',size,initialSize:512});
+    await t.run();
+    assert.deepEqual(t.calls,['prepare','cancel','commit','erase']);
+  }
+  const small=setup({url:'https://files.test/export.csv',mime:'text/csv',size:512});
+  await small.run();
+  assert.deepEqual(small.calls,[]);
+});
+test('CSV exports from page blobs and POST requests stay in the browser',async()=>{
+  for (const options of [{url:'blob:https://files.test/generated'}, {method:'POST'}]) {
+    const t=setup({url:'https://files.test/export.csv',mime:'text/csv',size:3 * 1024 * 1024,...options});
+    await t.run();
+    assert.deepEqual(t.calls,[]);
+  }
+});
+test('verified takeover keeps the browser length for integrity checks',async()=>{
+  const size=3 * 1024 * 1024;
+  const t=setup({size,config:{transferPolicy:'safe'}});
+  await t.run();
+  assert.equal(t.task().expected_size,size);
+  assert.deepEqual(t.calls,['prepare','commit','inspect']);
 });
 test('small DASH/HLS manifests hand off without using the XML or playlist length as media size',async()=>{
   for(const item of [
@@ -91,7 +116,7 @@ test('small DASH/HLS manifests hand off without using the XML or playlist length
 });
 test('unknown download lengths are captured without passing a fabricated expected size',async()=>{
   for (const size of [-1,0]) {
-    const t=setup({size});await t.run();
+    const t=setup({size,initialSize:512});await t.run();
     assert.deepEqual(t.calls,['prepare','cancel','commit','erase']);
     assert.equal(t.task().expected_size,null);
   }

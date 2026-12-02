@@ -269,12 +269,21 @@ impl Store {
     }
 
     pub fn commit(&self, id: TaskId) -> Result<Task> {
+        self.commit_prepared(id, None)
+    }
+
+    /// Persist the window request together with the transition that makes the task runnable.
+    pub fn commit_with_progress_window(&self, id: TaskId) -> Result<Task> {
+        self.commit_prepared(id, Some(true))
+    }
+
+    fn commit_prepared(&self, id: TaskId, window_request: Option<bool>) -> Result<Task> {
         let _admission = self.admit_work()?;
         let mut conn = self.connection()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute(
-            "UPDATE tasks SET state = 'queued' WHERE id = ?1 AND state = 'prepared'",
-            [id.to_string()],
+            "UPDATE tasks SET state = 'queued', window_request = ?2 WHERE id = ?1 AND state = 'prepared'",
+            params![id.to_string(), window_request],
         )?;
         let task = read_task(&tx, id)?.ok_or(Error::NotFound)?;
         tx.commit()?;
@@ -350,11 +359,15 @@ impl Store {
     }
 
     pub fn automatic_progress_window(&self, id: TaskId) -> Result<bool> {
-        let policy: Option<Vec<u8>> = self.connection()?.query_row(
-            "SELECT policy FROM tasks WHERE id = ?1",
-            [id.to_string()],
-            |row| row.get(0),
-        )?;
+        let (policy, window_request): (Option<Vec<u8>>, Option<bool>) =
+            self.connection()?.query_row(
+                "SELECT policy, window_request FROM tasks WHERE id = ?1",
+                [id.to_string()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+        if window_request.is_some() {
+            return Ok(false);
+        }
         Ok(policy
             .map(|bytes| serde_json::from_slice::<TaskPolicy>(&bytes))
             .transpose()?

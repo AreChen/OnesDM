@@ -322,7 +322,7 @@ impl Host {
                     Err(_) => json!({"ok":false,"error":"prepare_failed"}),
                 }
             }
-            Command::Commit { id } => match self.store.commit(id) {
+            Command::Commit { id } => match self.store.commit_with_progress_window(id) {
                 Ok(task) => json!({"ok":true,"state":state_name(task.state)}),
                 Err(_) => json!({"ok":false,"error":"commit_failed"}),
             },

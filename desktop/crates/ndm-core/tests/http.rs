@@ -1086,7 +1086,12 @@ async fn changed_validator_discards_old_partial_content() {
     let pending = tokio::spawn({
         let req = req.clone();
         let cancel = cancel.clone();
-        async move { download_http(&req, id, &HttpOptions::default(), cancel).await }
+        let options = HttpOptions {
+            max_bytes_per_second: Some(128 * 1024),
+            ..Default::default()
+        };
+        // Keep the first transfer in progress long enough to observe cached bytes.
+        async move { download_http(&req, id, &options, cancel).await }
     });
     let part_dir = dir.path().join(format!(".ndm-next-{id}"));
     let partial_bytes = || {
@@ -1676,6 +1681,55 @@ async fn rejected_range_retries_plain_get_with_the_same_direct_route_and_default
     assert_eq!(http.http_status, Some(200));
     assert_eq!(http.effective_proxy, Some(ProxyRoute::Direct));
     assert_eq!(http.failure, None);
+}
+
+#[tokio::test]
+async fn a_growing_attachment_is_verified_against_the_full_response_length() {
+    let dir = TempDir::new().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let app = Router::new().route(
+        "/files/download",
+        get(|headers: HeaderMap| async move {
+            let mut response = Response::builder()
+                .header(
+                    header::CONTENT_DISPOSITION,
+                    "attachment; filename*=utf-8''access.log",
+                )
+                .header(header::LAST_MODIFIED, "Wed, 02 Dec 2026 00:00:00 GMT");
+            if let Some(range) = headers.get(header::RANGE) {
+                assert_eq!(range, "bytes=0-0");
+                response = response
+                    .status(StatusCode::PARTIAL_CONTENT)
+                    .header(header::CONTENT_RANGE, "bytes 0-0/6");
+                response.body(Body::from("f")).unwrap()
+            } else {
+                // Last-Modified has only second precision, even when the file grew.
+                response.body(Body::from("first\nsecond\n")).unwrap()
+            }
+        }),
+    );
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let url = format!("http://{address}/files/download?path=access.log");
+    let store = Store::open(&dir.path().join("tasks.db")).unwrap();
+    let id = TaskId::new_v4();
+    let mut req = request(dir.path(), url);
+    req.suggested_filename = None;
+    store.prepare(id, &req).unwrap();
+    store.commit(id).unwrap();
+    let output = execute_http(
+        &store,
+        id,
+        &HttpOptions::default(),
+        CancellationToken::new(),
+        DownloadProgress::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(output.file_name().unwrap(), "access.log");
+    assert_eq!(std::fs::read(output).unwrap(), b"first\nsecond\n");
+    assert_eq!(store.get(id).unwrap().unwrap().size_verified, Some(true));
 }
 
 #[tokio::test]

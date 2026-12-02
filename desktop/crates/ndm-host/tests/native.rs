@@ -161,15 +161,20 @@ fn prepare_is_durable_idempotent_and_does_not_start_until_commit() {
         reopened.get(id).unwrap().unwrap().state,
         TaskState::Prepared
     );
+    assert!(reopened.progress_window_requests().unwrap().is_empty());
     let host = Host::new(reopened.clone(), dir.path().join("downloads"));
     assert_eq!(
         host.handle(json!({"type":"commit","id":id.to_string()}))["state"],
         "queued"
     );
+    assert_eq!(reopened.progress_window_requests().unwrap(), [(id, true)]);
+    assert!(!reopened.automatic_progress_window(id).unwrap());
+    reopened.finish_progress_window_request(id, true).unwrap();
     assert_eq!(
         host.handle(json!({"type":"commit","id":id.to_string()}))["state"],
         "queued"
     );
+    assert!(reopened.progress_window_requests().unwrap().is_empty());
     assert_eq!(reopened.get(id).unwrap().unwrap().state, TaskState::Queued);
 }
 

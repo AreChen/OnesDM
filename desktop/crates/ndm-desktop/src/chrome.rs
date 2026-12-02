@@ -595,7 +595,57 @@ pub(crate) fn activate_window(window: &Window, cx: &mut App) {
     window.activate_window();
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
+pub(crate) fn activate_window(window: &Window, cx: &mut App) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GWL_EXSTYLE, GetWindowLongW, HWND_NOTOPMOST, HWND_TOPMOST, IsIconic, SW_RESTORE,
+        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_SHOWWINDOW,
+        SetForegroundWindow, SetWindowPos, ShowWindow, WS_EX_TOPMOST,
+    };
+
+    let Ok(native) = HasWindowHandle::window_handle(window) else {
+        return;
+    };
+    let RawWindowHandle::Win32(native) = native.as_raw() else {
+        return;
+    };
+    let hwnd = native.hwnd.get();
+    let handle = Window::window_handle(window);
+    let mut app = cx.to_async();
+    // Native window messages can reenter GPUI. Release the app and window first.
+    cx.foreground_executor()
+        .spawn(async move {
+            if handle.update(&mut app, |_, _, _| ()).is_err() {
+                return;
+            }
+            let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
+            // SAFETY: hwnd still belongs to the checked live window on this UI thread.
+            let raised = unsafe {
+                let hwnd = hwnd as _;
+                if IsIconic(hwnd) != 0 {
+                    ShowWindow(hwnd, SW_RESTORE);
+                }
+                // If Windows denies activation, briefly show progress above
+                // normal windows while leaving keyboard focus where it is.
+                SetForegroundWindow(hwnd) == 0
+                    && (GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST == 0)
+                    && SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, flags | SWP_SHOWWINDOW) != 0
+            };
+            if raised {
+                app.background_executor()
+                    .timer(std::time::Duration::from_secs(2))
+                    .await;
+                if handle.update(&mut app, |_, _, _| ()).is_ok() {
+                    // SAFETY: recheck the window before using the handle after the timer.
+                    unsafe { SetWindowPos(hwnd as _, HWND_NOTOPMOST, 0, 0, 0, 0, flags) };
+                }
+            }
+        })
+        .detach();
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 pub(crate) fn activate_window(window: &Window, _: &mut App) {
     window.activate_window();
 }
