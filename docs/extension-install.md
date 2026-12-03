@@ -39,8 +39,8 @@ publishes the extension ZIP and checksum as a separate GitHub Release.
 Use **Open page resources** to search and select the images, video, audio,
 HLS and DASH resources observed in a tab. The window shows available image
 and player previews. The takeover size setting applies to automatic browser
-downloads. Under **Settings**, select English, Simplified Chinese or the
-browser language. **Versions and plugins** lists the extension, desktop
+downloads. Under **Settings**, choose one of the nine OnesDM interface
+languages or follow the browser. **Versions and plugins** lists the extension, desktop
 and installed plugin versions whenever the desktop provides them.
 
 The extension offers **Send page to a plugin** when the desktop reports
@@ -74,7 +74,7 @@ macOS 或 Linux 若要继续使用旧扩展，可复制扩展 ID，粘贴到 **O
 
 点 **打开网页资源** 可搜索和选择当前标签页已发现的图片、音视频、HLS 和 DASH。
 有可用的图片、播放器封面或视频帧时，资源条目会显示缩略图。文件大小门槛用于自动接管。
-在 **设置** 可选择简体中文、英文或跟随浏览器，**版本与插件** 会显示扩展、
+在 **设置** 可从 OnesDM 的九种界面语言中选择，或跟随浏览器。**版本与插件** 会显示扩展、
 桌面端和已安装插件的版本。
 
 桌面端发现适用于当前网页的已安装引擎时，扩展会提供用该插件解析本页的入口。

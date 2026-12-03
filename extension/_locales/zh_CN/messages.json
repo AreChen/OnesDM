@@ -1,4 +1,7 @@
 {
+  "extensionName": {
+    "message": "OnesDM 浏览器扩展"
+  },
   "extensionDescription": {
     "message": "将浏览器下载交给 OnesDM，并查看网页资源。"
   },

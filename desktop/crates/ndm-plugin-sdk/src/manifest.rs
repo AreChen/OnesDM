@@ -1,5 +1,9 @@
 //! Metadata shared by the installer, native controls, and MCP.
-use std::{collections::HashSet, fmt, io, path::Path};
+use std::{
+    collections::{BTreeMap, HashSet},
+    fmt, io,
+    path::Path,
+};
 
 use semver::{Version, VersionReq};
 use serde::{Deserialize, Serialize};
@@ -13,6 +17,8 @@ pub struct Localized {
     pub en: String,
     #[serde(default)]
     pub zh: String,
+    #[serde(flatten)]
+    pub translations: BTreeMap<String, String>,
 }
 
 impl Localized {
@@ -24,8 +30,23 @@ impl Localized {
         }
     }
 
+    pub fn translation(&self, locale: &str) -> Option<&str> {
+        let value = match locale {
+            "en" => &self.en,
+            "zh" | "zh-CN" => &self.zh,
+            _ => self.translations.get(locale)?,
+        };
+        (!value.trim().is_empty()).then_some(value.as_str())
+    }
+
+    pub fn fits_limit(&self, bytes: usize) -> bool {
+        self.en.len() <= bytes
+            && self.zh.len() <= bytes
+            && self.translations.values().all(|value| value.len() <= bytes)
+    }
+
     fn valid(&self, limit: usize) -> bool {
-        !self.en.trim().is_empty() && self.en.len() <= limit && self.zh.len() <= limit
+        !self.en.trim().is_empty() && self.fits_limit(limit)
     }
 }
 

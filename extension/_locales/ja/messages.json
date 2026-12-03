@@ -1,4 +1,7 @@
 {
+  "extensionName": {
+    "message": "OnesDM ブラウザー拡張機能"
+  },
   "extensionDescription": {
     "message": "ブラウザーのダウンロードやページ内のリソースを OnesDM に送ります。"
   },

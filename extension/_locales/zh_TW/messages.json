@@ -1,4 +1,7 @@
 {
+  "extensionName": {
+    "message": "OnesDM 瀏覽器擴充功能"
+  },
   "extensionDescription": {
     "message": "將瀏覽器下載交給 OnesDM，並檢視網頁資源。"
   },

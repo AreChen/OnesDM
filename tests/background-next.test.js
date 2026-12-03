@@ -3,7 +3,7 @@ const assert = require('node:assert/strict');
 const vm = require('node:vm');
 const fs = require('node:fs');
 
-function setup({capture=true,method='GET',url='https://files.test/file.zip',finalUrl=url,finalCapture,size=2097152,initialSize=size,mime='application/zip',referrer='https://page.test/',initiator,requestType,fetchSite,config={},prepareOk=true,backendAbsent=false,sharedSession={},delayInitialSettings=false,failInitialSettings=false,nativeError}={}) {
+function setup({capture=true,method='GET',url='https://files.test/file.zip',finalUrl=url,finalCapture,size=2097152,initialSize=size,mime='application/zip',referrer='https://page.test/',initiator,requestType,fetchSite,config={},prepareOk=true,backendAbsent=false,sharedSession={},delayInitialSettings=false,failInitialSettings=false,nativeError,filenameEvent=false,waitForNative={},scheduleTimeout=setTimeout}={}) {
   const listeners={}, calls=[], nativeAttempts=[], saved={backend:'next',transferPolicy:'immediate',...config};
   let preparedTask;
   if (backendAbsent) delete saved.backend;
@@ -30,6 +30,7 @@ function setup({capture=true,method='GET',url='https://files.test/file.zip',fina
   const chrome={
     storage:{local:storage,onChanged:{addListener:f=>listeners.settingsChanged=f},session:{get:async key=>({[key]:sharedSession[key]}),set:async value=>Object.assign(sharedSession,value),remove:async key=>delete sharedSession[key]}}, cookies:{getAll:async()=>[]},
     downloads:{onCreated:{addListener:f=>listeners.download=f},
+      onDeterminingFilename:filenameEvent ? {addListener:f=>listeners.determineFilename=f} : undefined,
       search:async()=>[{id:5,state,error,totalBytes:size,url,finalUrl}],
       cancel:async()=>{calls.push('cancel');state='interrupted';error='USER_CANCELED'},
       erase:async()=>calls.push('erase')},
@@ -40,6 +41,7 @@ function setup({capture=true,method='GET',url='https://files.test/file.zip',fina
         nativeAttempts.push([name,message.type]);
         if (name==='com.onesdm.host' && nativeError) throw new Error(nativeError);
         calls.push(message.type);
+        if (waitForNative[message.type]) await waitForNative[message.type];
         if(message.type==='prepare'){ preparedTask=message.task;assert.equal(message.task.headers.cookie,'session=private');return {ok:prepareOk,state:'prepared'} }
         if(message.type==='commit')return {ok:true,state:'queued'};
         return {ok:true};
@@ -48,13 +50,14 @@ function setup({capture=true,method='GET',url='https://files.test/file.zip',fina
     notifications:{create:async()=>{calls.push('notification')},clear:async()=>{},onButtonClicked:{addListener:f=>listeners.approve=f},onClosed:{addListener(){}}},
     i18n:{getUILanguage:()=> 'en-US'},
   };
-  const ctx={chrome,URL,AbortSignal,crypto:{randomUUID:()=> '00000000-0000-4000-8000-000000000001'},setTimeout,clearTimeout,console,fetch:async()=>({ok:true,headers:{get:()=>null}}),importScripts(...files){for(const file of files)vm.runInContext(fs.readFileSync('extension/'+file,'utf8'),ctx)}};
+  const ctx={chrome,URL,AbortController,AbortSignal,crypto:{randomUUID:()=> '00000000-0000-4000-8000-000000000001'},setTimeout:scheduleTimeout,clearTimeout,console,fetch:async()=>({ok:true,headers:{get:()=>null}}),importScripts(...files){for(const file of files)vm.runInContext(fs.readFileSync('extension/'+file,'utf8'),ctx)}};
   vm.createContext(ctx);vm.runInContext(fs.readFileSync('extension/background.js','utf8'),ctx);
   const download=()=>listeners.download({id:5,url,finalUrl,referrer,totalBytes:initialSize,mime});
+  const determineFilename=suggest=>listeners.determineFilename({id:5,url,finalUrl,referrer,totalBytes:initialSize,mime,filename:'browser-name.zip'},suggest);
   const ready=()=>vm.runInContext('captureReady',ctx);
   const request=(details={})=>listeners.headers({requestId:'abc',method,url,tabId:1,requestHeaders:[{name:'Cookie',value:'session=private'}],...details});
   return {calls,saved,nativeAttempts,task:()=>preparedTask,install:reason=>listeners.installed({reason}),approve:()=>listeners.approve('ndm-next-confirm:5',0),
-    request,download,ready,releaseInitialSettings:()=>releaseInitialSettings(),
+    request,download,determineFilename,ready,releaseInitialSettings:()=>releaseInitialSettings(),
     failSettingsRead:()=>failNextRead=true,
     state:()=>JSON.parse(vm.runInContext('JSON.stringify({size:requests.size, expires:!!expiryTimer, download:!!requests.get("abc")?.headers, media:!!requests.get("abc")?.mediaCapture})',ctx)),
     change:(values,fail=false)=>{
@@ -78,6 +81,64 @@ test('new backend stores request before cancel and commits after cancel',async()
   assert.deepEqual(t.nativeAttempts,[['com.onesdm.host','prepare'],['com.onesdm.host','commit']]);
   assert.equal(t.task().expected_size,null);
 });
+
+const flushEvents = () => new Promise(resolve => setImmediate(resolve));
+
+function pendingReply() {
+  let resolve;
+  const promise = new Promise(finish => { resolve = finish; });
+  return {promise,resolve};
+}
+
+async function beginFilenameDetermination(options) {
+  const t=setup({...options,filenameEvent:true});
+  await t.ready();
+  t.request();
+  assert.equal(t.determineFilename((...args)=>t.calls.push(args.length ? args : 'suggest')),true);
+  await flushEvents();
+  return t;
+}
+
+test('browser waits for prepare and cancel before deciding whether to show its save dialog',async()=>{
+  const prepare=pendingReply();
+  const commit=pendingReply();
+  const t=await beginFilenameDetermination({waitForNative:{prepare:prepare.promise,commit:commit.promise}});
+  assert.deepEqual(t.calls,['prepare']);
+  prepare.resolve();
+  await flushEvents();
+  assert.deepEqual(t.calls,['prepare','cancel','suggest','commit']);
+  assert.equal(t.task().suggested_filename,'browser-name.zip');
+  commit.resolve();
+  await flushEvents();
+  assert.deepEqual(t.calls,['prepare','cancel','suggest','commit','erase']);
+});
+
+test('the browser still chooses the save path for skipped or rejected downloads',async()=>{
+  const small=await beginFilenameDetermination({size:512});
+  assert.deepEqual(small.calls,['suggest']);
+  const rejected=await beginFilenameDetermination({prepareOk:false});
+  assert.deepEqual(rejected.calls,['prepare','abort','suggest']);
+  const confirmation=await beginFilenameDetermination({config:{captureMode:'confirm'}});
+  assert.deepEqual(confirmation.calls,['suggest','notification']);
+});
+
+test('an expired filename wait leaves the download in the browser even if prepare later succeeds',async()=>{
+  const prepare=pendingReply();
+  let expire;
+  const scheduleTimeout = (callback,delay) => {
+    if (delay !== 5000) return setTimeout(callback,delay);
+    expire = callback;
+  };
+  const t=await beginFilenameDetermination({scheduleTimeout,waitForNative:{prepare:prepare.promise}});
+  assert.deepEqual(t.calls,['prepare']);
+  expire();
+  assert.deepEqual(t.calls,['prepare','suggest']);
+  prepare.resolve();
+  await flushEvents();
+  assert.deepEqual(t.calls,['prepare','suggest','abort']);
+  assert.equal(t.saved['ndmNextHandoff:5'],undefined);
+});
+
 test('plain HTTP CSV downloads use the current size for the takeover threshold',async()=>{
   for (const size of [3 * 1024 * 1024, 8 * 1024 * 1024]) {
     const t=setup({url:'https://files.test/export.csv',mime:'text/csv',size,initialSize:512});

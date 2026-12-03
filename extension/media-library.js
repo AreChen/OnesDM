@@ -27,7 +27,8 @@ function filterMedia(items,query,kind,language = 'en') {
 
 function pluginName(plugin, language) {
   const name = plugin.name || {};
-  if (name[language]) return name[language];
+  const localized = name[language];
+  if (typeof localized === 'string' && localized.trim()) return localized;
   if ((plugin.plugin || plugin.id) === 'yt-dlp' && name.en === 'Media Downloader') {
     return libraryText('mediaDownloader', language);
   }

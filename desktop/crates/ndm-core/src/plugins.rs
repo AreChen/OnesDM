@@ -91,20 +91,15 @@ impl Catalog {
         if catalog.schema != 1
             || catalog.categories.len() > 16
             || catalog.categories.iter().any(|(id, name)| {
-                !valid_identifier(id)
-                    || name.en.trim().is_empty()
-                    || name.en.len() > 96
-                    || name.zh.len() > 96
+                !valid_identifier(id) || name.en.trim().is_empty() || !name.fits_limit(96)
             })
             || catalog.plugins.len() > 128
             || catalog.plugins.iter().any(|plugin| {
                 !valid_identifier(&plugin.id)
                     || !ids.insert(&plugin.id)
                     || plugin.name.en.is_empty()
-                    || plugin.name.en.len() > 128
-                    || plugin.name.zh.len() > 128
-                    || plugin.description.en.len() > 1024
-                    || plugin.description.zh.len() > 1024
+                    || !plugin.name.fits_limit(128)
+                    || !plugin.description.fits_limit(1024)
                     || plugin
                         .category
                         .as_ref()

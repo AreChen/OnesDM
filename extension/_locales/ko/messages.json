@@ -1,4 +1,7 @@
 {
+  "extensionName": {
+    "message": "OnesDM 브라우저 확장 프로그램"
+  },
   "extensionDescription": {
     "message": "브라우저 다운로드와 페이지 리소스를 OnesDM으로 보냅니다."
   },

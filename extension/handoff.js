@@ -37,24 +37,25 @@ class Handoff {
     return true;
   }
 
-  async transfer(downloadId, task, policy = 'immediate') {
+  async transfer(downloadId, task, policy = 'immediate', { signal, onBrowserCanceled } = {}) {
     const key = `ndmNextHandoff:${downloadId}`;
-    if (this.inFlight.has(key)) return false;
+    if (signal?.aborted || this.inFlight.has(key)) return false;
     this.inFlight.add(key);
     let entry = {id:this.uuid(),downloadId,phase:'preparing'};
     try {
       const existing = await this.storage.get(key);
       if (existing[key]) { this.onPending(); return false; }
+      if (signal?.aborted) return false;
       await this.save(key, entry);
-      const prepared = await this.call({type:'prepare',id:entry.id,task});
-      if (!prepared?.ok || prepared.state !== 'prepared') {
+      const prepared = !signal?.aborted && await this.call({type:'prepare',id:entry.id,task});
+      if (!prepared?.ok || prepared.state !== 'prepared' || signal?.aborted) {
         await this.abort(key,entry);
         return false;
       }
       entry = {...entry,phase:'prepared'};
       try { await this.save(key,entry); } catch { await this.abort(key,entry); return false; }
       const [current] = await this.downloads.search({id:downloadId});
-      if (!current || current.state !== 'in_progress') {
+      if (signal?.aborted || !current || current.state !== 'in_progress') {
         await this.abort(key,entry);
         return false;
       }
@@ -65,15 +66,18 @@ class Handoff {
       }
       entry = {...entry,phase:'cancel_requested'};
       try { await this.save(key,entry); } catch { await this.abort(key,entry); return false; }
+      if (signal?.aborted) { await this.abort(key,entry); return false; }
       try {
         await this.downloads.cancel(downloadId);
       } catch {
         const [after] = await this.downloads.search({id:downloadId});
-        if (after?.state === 'interrupted' && after.error === 'USER_CANCELED') return await this.commit(key,entry);
-        if (after && ['in_progress','complete'].includes(after.state)) await this.abort(key,entry);
-        else this.onPending();
-        return false;
+        if (after?.state !== 'interrupted' || after.error !== 'USER_CANCELED') {
+          if (after && ['in_progress','complete'].includes(after.state)) await this.abort(key,entry);
+          else this.onPending();
+          return false;
+        }
       }
+      onBrowserCanceled?.();
       return await this.commit(key,entry);
     } catch {
       // The last durable phase guides recovery; never cancel if its write failed.

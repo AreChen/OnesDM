@@ -385,16 +385,19 @@ chrome.notifications?.onButtonClicked.addListener((id,button) => {
 });
 chrome.notifications?.onClosed.addListener(id => { forgetApproval(id).catch(() => {}); });
 
+const FILENAME_WAIT_MS = 5000;
+
 function knownDownloadSize(value) {
   // Chromium may expose zero before the actual length is known.
   return Number.isSafeInteger(value) && value > 0 ? value : undefined;
 }
 
-chrome.downloads.onCreated.addListener(async download => {
+async function handleBrowserDownload(download, { signal, release } = {}) {
   try {
     await captureReady;
     const config = await settings();
-    if (config.enabled !== true) return;
+    if (signal?.aborted || config.enabled !== true) return;
+    if (config.backend !== 'next' || config.captureMode === 'confirm' || config.transferPolicy !== 'immediate') release?.();
     const [current] = await chrome.downloads.search({id:download.id});
     if (!current || current.state !== 'in_progress') return;
     const item = {
@@ -423,16 +426,42 @@ chrome.downloads.onCreated.addListener(async download => {
     }
     if (config.backend === 'next') {
       if (!captureEnabled) return;
-      const task = browserTask(item,current,undefined,download.url,config);
+      const task = browserTask(item,{...current,filename:current.filename || download.filename},undefined,download.url,config);
       if (!task) return;
       if (config.captureMode === 'confirm') await askToTakeOver(current,task,config);
-      else await handoff.transfer(download.id,task,config.transferPolicy);
+      else await handoff.transfer(download.id,task,config.transferPolicy,{signal,onBrowserCanceled:release});
     } else if (await sendLegacy(item)) {
       await chrome.downloads.cancel(download.id);
       await chrome.downloads.erase({id:download.id});
     }
-  } catch { console.warn('OnesDM: download left in browser'); }
-});
+  } catch {
+    console.warn('OnesDM: download left in browser');
+  } finally {
+    release?.();
+  }
+}
+
+if (chrome.downloads.onDeterminingFilename) {
+  chrome.downloads.onDeterminingFilename.addListener((download, suggest) => {
+    // Chromium waits for this callback before opening its save dialog.
+    const controller = new AbortController();
+    let waiting = true;
+    const timer = setTimeout(() => {
+      controller.abort();
+      release();
+    }, FILENAME_WAIT_MS);
+    function release() {
+      if (!waiting) return;
+      waiting = false;
+      clearTimeout(timer);
+      suggest();
+    }
+    handleBrowserDownload(download,{signal:controller.signal,release});
+    return true;
+  });
+} else {
+  chrome.downloads.onCreated.addListener(handleBrowserDownload);
+}
 chrome.downloads.onChanged?.addListener(delta => { if (delta.state || delta.error) handoff.recover().catch(scheduleRecovery); });
 
 chrome.webRequest.onHeadersReceived.addListener(async details => {

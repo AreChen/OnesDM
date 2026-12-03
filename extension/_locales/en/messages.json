@@ -1,4 +1,7 @@
 {
+  "extensionName": {
+    "message": "OnesDM Extension"
+  },
   "extensionDescription": {
     "message": "Browser download handoff and page resources for OnesDM."
   },

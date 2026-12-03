@@ -110,7 +110,9 @@ impl Language {
     }
 
     pub fn plugin_text(self, value: &ndm_core::plugins::Localized) -> &str {
-        self.text(&value.zh, &value.en)
+        value
+            .translation(self.code())
+            .unwrap_or_else(|| self.text("", &value.en))
     }
 
     pub fn runtime_error(self, error: &ndm_core::plugins::RuntimeDependencyError) -> String {
@@ -217,6 +219,40 @@ mod tests {
             assert_eq!(Language::from_system_tag(tag), Some(expected));
         }
         assert_eq!(Language::from_system_tag("sv-SE"), None);
+    }
+
+    #[test]
+    fn plugin_translations_take_priority_and_old_manifests_keep_their_fallback() {
+        use ndm_core::plugins::Localized;
+        use serde_json::json;
+
+        let translated: Localized = serde_json::from_value(json!({
+            "en": "Peer limit",
+            "zh": "节点上限",
+            "zh-Hant": "連線節點上限",
+            "ja": "プラグインのピア制限",
+            "fr": "",
+        }))
+        .unwrap();
+        assert_eq!(
+            Language::Japanese.plugin_text(&translated),
+            "プラグインのピア制限"
+        );
+        assert_eq!(
+            Language::TraditionalChinese.plugin_text(&translated),
+            "連線節點上限"
+        );
+        assert_eq!(Language::Chinese.plugin_text(&translated), "节点上限");
+        assert_eq!(
+            Language::French.plugin_text(&translated),
+            Language::French.text("", "Peer limit")
+        );
+        let browser_metadata = serde_json::to_value(translated).unwrap();
+        assert_eq!(browser_metadata["zh-Hant"], "連線節點上限");
+
+        let old: Localized = serde_json::from_value(json!({"en": "One label"})).unwrap();
+        assert_eq!(Language::Japanese.plugin_text(&old), "One label");
+        assert_eq!(Language::Chinese.plugin_text(&old), "One label");
     }
 
     #[test]

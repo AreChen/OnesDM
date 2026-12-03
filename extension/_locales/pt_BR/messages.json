@@ -1,4 +1,7 @@
 {
+  "extensionName": {
+    "message": "Extensão do OnesDM"
+  },
   "extensionDescription": {
     "message": "Envie downloads do navegador e recursos da página ao OnesDM."
   },

@@ -2,7 +2,14 @@ const test=require('node:test');
 const assert=require('node:assert/strict');
 const fs=require('node:fs');
 const vm=require('node:vm');
-const {mediaName,mediaFormat,filterMedia}=require('../extension/media-library.js');
+const {mediaName,mediaFormat,filterMedia,pluginName}=require('../extension/media-library.js');
+
+test('extension actions display the selected plugin translation and support older manifests',()=>{
+  const plugin={id:'yt-dlp',name:{en:'Media Downloader',zh:'流媒体下载','zh-Hant':'影音下載',de:'Medien speichern'}};
+  assert.equal(pluginName(plugin,'zh-Hant'),'影音下載');
+  assert.equal(pluginName(plugin,'de'),'Medien speichern');
+  assert.equal(pluginName({id:'custom',name:{en:'Example'}},'ja'),'Example');
+});
 
 test('resource search handles decoded multilingual names and generic MIME formats',()=>{
   const items=[{id:'zh',url:'https://cdn.test/%E9%9F%B3%E4%B9%90%EF%BC%A1.mp3',type:'application/octet-stream'},
