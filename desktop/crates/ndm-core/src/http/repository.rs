@@ -15,10 +15,17 @@ fn https_host(url: &Url, domains: &[&str]) -> bool {
 }
 
 fn hf_resolve(url: &Url) -> bool {
-    https_host(url, &["huggingface.co", "www.huggingface.co", "hf.co"])
-        && url.path_segments().is_some_and(|mut parts| {
-            parts.any(|part| part == "resolve") && parts.next().is_some() && parts.next().is_some()
-        })
+    https_host(
+        url,
+        &[
+            "huggingface.co",
+            "www.huggingface.co",
+            "hf.co",
+            "hf-mirror.com",
+        ],
+    ) && url.path_segments().is_some_and(|mut parts| {
+        parts.any(|part| part == "resolve") && parts.next().is_some() && parts.next().is_some()
+    })
 }
 
 fn basename(path: &str) -> Option<String> {
@@ -273,6 +280,37 @@ mod tests {
                 http_filename_hint(&Url::parse(url).unwrap()).as_deref(),
                 expected
             );
+        }
+    }
+
+    #[test]
+    fn hf_mirror_uses_linked_digest_only_for_https_resolve_urls() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-linked-etag",
+            format!("\"{}\"", "ab".repeat(32)).parse().unwrap(),
+        );
+        for (url, expected) in [
+            (
+                "https://hf-mirror.com/org/repo/resolve/main/model.gguf?download=true",
+                Some([0xab; 32]),
+            ),
+            (
+                "http://hf-mirror.com/org/repo/resolve/main/model.gguf",
+                None,
+            ),
+            (
+                "https://hf-mirror.com:8443/org/repo/resolve/main/model.gguf",
+                None,
+            ),
+            (
+                "https://hf-mirror.com.example.test/org/repo/resolve/main/model.gguf",
+                None,
+            ),
+            ("https://hf-mirror.com/org/repo/blob/main/model.gguf", None),
+        ] {
+            let url = Url::parse(url).unwrap();
+            assert_eq!(hf_lfs_digest(&url, &headers), expected, "{url}");
         }
     }
 
