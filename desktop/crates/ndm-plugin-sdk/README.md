@@ -191,8 +191,8 @@ Use the `.exe` suffix in the manifest on Windows. In OnesDM, choose
 From the `desktop` directory:
 
 ```sh
-cargo +1.100.0 build --locked -p ndm-plugin-sdk --example file-copy
-cargo +1.100.0 test --locked -p ndm-core --test plugin_engine
+cargo +1.101.0 build --locked -p ndm-plugin-sdk --example file-copy
+cargo +1.101.0 test --locked -p ndm-core --test plugin_engine
 ```
 
 The contract suite checks launch, progress, cancellation, child-process

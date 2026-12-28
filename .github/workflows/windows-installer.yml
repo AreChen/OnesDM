@@ -53,9 +53,9 @@ jobs:
       - name: Install Rust and packaging tools
         shell: pwsh
         run: |
-          rustup toolchain install 1.100.0 --profile minimal
+          rustup toolchain install 1.101.0 --profile minimal
           if ($LASTEXITCODE -ne 0) { throw 'Rust installation failed.' }
-          cargo +1.100.0 install cargo-about --version 0.9.3 --features cli --locked `
+          cargo +1.101.0 install cargo-about --version 0.9.3 --features cli --locked `
             --root "$env:RUNNER_TEMP/ndm-packaging-tools"
           if ($LASTEXITCODE -ne 0) { throw 'cargo-about installation failed.' }
           $cargoAbout = Join-Path $env:RUNNER_TEMP 'ndm-packaging-tools/bin/cargo-about.exe'
@@ -69,7 +69,7 @@ jobs:
         shell: pwsh
         working-directory: desktop
         run: |
-          cargo +1.100.0 fetch --locked
+          cargo +1.101.0 fetch --locked
           if ($LASTEXITCODE -ne 0) { throw 'Dependency fetch failed.' }
           & "$env:RUNNER_TEMP/ndm-packaging-tools/bin/cargo-about.exe" generate `
             --frozen --workspace --target x86_64-pc-windows-msvc --fail `
@@ -91,7 +91,7 @@ jobs:
         shell: pwsh
         working-directory: desktop
         run: |
-          cargo +1.100.0 test --locked --workspace
+          cargo +1.101.0 test --locked --workspace
           if ($LASTEXITCODE -ne 0) { throw 'Workspace tests failed.' }
       - name: Upload unsigned installer
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7

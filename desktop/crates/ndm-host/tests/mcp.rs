@@ -451,7 +451,7 @@ fn download_overrides_and_failure_diagnostics_round_trip_through_mcp() {
                 headers.push_str(&line.to_ascii_lowercase());
             }
             assert!(headers.contains("user-agent: private-agent\r\n"));
-            assert_eq!(headers.contains("range: bytes=0-0\r\n"), has_range);
+            assert_eq!(headers.contains("range: bytes=0-65535\r\n"), has_range);
             let body = if response.starts_with("401") {
                 "private-body"
             } else {

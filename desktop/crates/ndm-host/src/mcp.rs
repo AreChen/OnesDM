@@ -2,7 +2,6 @@
 use std::{
     io::{self, BufReader, Write},
     path::PathBuf,
-    process::{Command, Stdio},
     sync::mpsc,
     time::{Duration, Instant},
 };
@@ -748,34 +747,14 @@ impl Server {
     }
 
     fn ensure_desktop(&self) -> Result<(), &'static str> {
-        if ndm_core::wait_for_desktop_ready(&self.profile, Duration::ZERO).unwrap_or(false) {
-            return Ok(());
-        }
-        if !ndm_core::desktop_is_running(&self.profile).unwrap_or(false) {
-            let executable = std::env::current_exe()
-                .map_err(|_| "Desktop executable is unavailable.")?
-                .with_file_name(if cfg!(windows) {
-                    "ndm-desktop.exe"
-                } else {
-                    "ndm-desktop"
-                });
-            let mut child = Command::new(executable)
-                .args(["--handoff", "--background"])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .map_err(|_| "Could not launch OnesDM.")?;
-            std::thread::spawn(move || {
-                let _ = child.wait();
+        let executable = std::env::current_exe()
+            .map_err(|_| "Desktop executable is unavailable.")?
+            .with_file_name(if cfg!(windows) {
+                "ndm-desktop.exe"
+            } else {
+                "ndm-desktop"
             });
-        }
-        if ndm_core::wait_for_desktop_ready(&self.profile, Duration::from_secs(20)).unwrap_or(false)
-        {
-            Ok(())
-        } else {
-            Err("OnesDM did not become ready.")
-        }
+        super::ensure_desktop(&self.profile, &executable, true)
     }
 
     fn wake(&self) {

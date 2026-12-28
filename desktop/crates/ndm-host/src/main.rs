@@ -138,6 +138,41 @@ fn watch_appearance(profile: &std::path::Path, input: &mut impl io::Read) -> io:
     }
 }
 
+fn ensure_desktop(
+    data_dir: &std::path::Path,
+    executable: &std::path::Path,
+    background: bool,
+) -> Result<(), &'static str> {
+    use std::time::Duration;
+
+    // A ready instance already has the scheduler and UI listeners. Launching
+    // another desktop just to lose the instance lock delays every handoff.
+    if ndm_core::wait_for_desktop_ready(data_dir, Duration::ZERO).unwrap_or(false) {
+        return Ok(());
+    }
+    if !ndm_core::desktop_is_running(data_dir).unwrap_or(false) {
+        let mut command = Command::new(executable);
+        command.arg("--handoff");
+        if background {
+            command.arg("--background");
+        }
+        let mut child = command
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|_| "Could not launch OnesDM.")?;
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+    }
+    if ndm_core::wait_for_desktop_ready(data_dir, Duration::from_secs(20)).unwrap_or(false) {
+        Ok(())
+    } else {
+        Err("OnesDM did not become ready.")
+    }
+}
+
 fn desktop_message(
     host: &Host,
     data_dir: &std::path::Path,
@@ -145,35 +180,16 @@ fn desktop_message(
     request: Value,
 ) -> Value {
     let kind = request.get("type").and_then(Value::as_str);
-    let can_commit = if matches!(kind, Some("commit" | "discard")) {
-        let launched = Command::new(executable)
-            .arg("--handoff")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn();
-        #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
-        {
-            launched.is_ok()
-                && ndm_core::wait_for_desktop_ready(data_dir, std::time::Duration::from_secs(20))
-                    .unwrap_or(false)
-        }
-        #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
-        {
-            launched.is_ok()
-        }
-    } else {
-        true
-    };
+    let needs_desktop = matches!(kind, Some("commit" | "discard"));
     let mut result = if (matches!(kind, Some("status" | "browser_context" | "prepare"))
         && !executable.is_file())
-        || !can_commit
+        || (needs_desktop && ensure_desktop(data_dir, executable, false).is_err())
     {
         json!({"ok":false,"error":"desktop_unavailable"})
     } else {
-        host.handle(request.clone())
+        host.handle(request)
     };
-    if matches!(kind, Some("commit" | "discard")) && result.get("ok") == Some(&Value::Bool(true)) {
+    if needs_desktop && result.get("ok") == Some(&Value::Bool(true)) {
         // Commit only after startup recovery finishes, then wake the scheduler.
         // A retry is safe if the desktop exits between these two operations.
         #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
@@ -597,5 +613,79 @@ mod storage_tests {
             std::fs::write(directory.path().join("preferences.json"), serde_json::to_vec(&serde_json::json!({"download_dir": expected, "use_system_download_dir": false})).unwrap()).unwrap();
             assert_eq!(configured_downloads(directory.path()), expected);
         }
+    }
+
+    #[test]
+    fn ready_desktop_commits_and_wakes_without_launching_a_second_process() {
+        use super::*;
+        let profile = tempfile::tempdir().unwrap();
+        let root = profile.path();
+        let store = Arc::new(Store::open(&root.join("tasks.db")).unwrap());
+        let host = Host::new(store.clone(), root.to_owned());
+        let id = ndm_core::TaskId::new_v4();
+        let prepared = host.handle(json!({
+            "type":"prepare", "id":id, "task":{"url":"https://example.test/file.bin"}
+        }));
+        assert_eq!(prepared["state"], "prepared");
+
+        #[cfg(windows)]
+        let event = |kind, signaled| {
+            use std::os::windows::io::{FromRawHandle, OwnedHandle};
+            let name: Vec<u16> = format!("{}-{kind}", ndm_core::desktop_instance_namespace(root))
+                .encode_utf16()
+                .chain([0])
+                .collect();
+            // SAFETY: the unique event name is terminated and the non-null handle is owned.
+            unsafe {
+                let handle = windows_sys::Win32::System::Threading::CreateEventW(
+                    std::ptr::null(),
+                    1,
+                    signaled,
+                    name.as_ptr(),
+                );
+                assert!(!handle.is_null());
+                OwnedHandle::from_raw_handle(handle)
+            }
+        };
+        #[cfg(windows)]
+        let (_ready, wake) = (event("ready", 1), event("wake", 0));
+        #[cfg(unix)]
+        let listener = std::os::unix::net::UnixListener::bind(
+            ndm_core::unix_instance::socket_path(root).unwrap(),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        let desktop = std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            for command in *b"RW" {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0];
+                stream.read_exact(&mut buf).unwrap();
+                assert_eq!(buf, [command]);
+                stream.write_all(&[1]).unwrap();
+            }
+        });
+        let result = desktop_message(
+            &host,
+            root,
+            &root.join("missing-desktop"),
+            json!({"type":"commit","id":id}),
+        );
+        assert_eq!(result["state"], "queued");
+        assert_eq!(store.progress_window_requests().unwrap(), [(id, true)]);
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawHandle;
+            use windows_sys::Win32::{
+                Foundation::WAIT_OBJECT_0, System::Threading::WaitForSingleObject,
+            };
+            // SAFETY: the wake event remains owned and open for this non-blocking wait.
+            assert_eq!(
+                unsafe { WaitForSingleObject(wake.as_raw_handle(), 0) },
+                WAIT_OBJECT_0
+            );
+        }
+        #[cfg(unix)]
+        desktop.join().unwrap();
     }
 }

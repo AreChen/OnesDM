@@ -50,10 +50,18 @@ impl Render for ProgressWindow {
             .as_ref()
             .and_then(crate::filenames::display_name)
             .unwrap_or_else(|| self.text("下载任务", "Download").into());
+        let syncing_file = phase == ProgressPhase::Finalizing
+            && self
+                .snapshot
+                .as_ref()
+                .is_some_and(|p| p.http.is_some() && p.finalization_total_ms.is_none());
         let status = match (state, phase) {
             (TaskState::Prepared, _) => self.text("等待确认", "Awaiting confirmation"),
             (TaskState::Queued, _) => self.text("等待中", "Queued"),
-            (TaskState::Running, ProgressPhase::Merging) => self.text("合并中", "Merging"),
+            (TaskState::Running, ProgressPhase::Merging) => {
+                self.text("已收齐，正在本地合并", "Downloaded · Merging locally")
+            }
+            (TaskState::Running, _) if syncing_file => self.text("正在保存", "Saving"),
             (TaskState::Running, ProgressPhase::Saving) => self.text("正在保存", "Saving"),
             (TaskState::Running, ProgressPhase::Finalizing) => self.text("正在封装", "Finalizing"),
             (TaskState::Running, _) => self.text("下载中", "Downloading"),
@@ -373,7 +381,19 @@ impl Render for ProgressWindow {
             .child(progress_track(fill, edge));
         let elapsed = format_elapsed(self.snapshot.as_ref().map(|snapshot| snapshot.elapsed_ms));
         let mut chips = metric_group();
-        if active {
+        if state == TaskState::Running && (phase == ProgressPhase::Merging || syncing_file) {
+            // OS writeback is bursty. A network-style ETA extrapolated from a
+            // single disk stall can be minutes off, even on the final flush.
+            if !syncing_file && self.speed > 0 {
+                chips = chips.child(metric_chip(
+                    IconName::FolderOpen,
+                    self.text("合并速度", "Merge speed"),
+                    format!("{}/s", format_bytes(self.speed)),
+                    edge,
+                    muted,
+                ));
+            }
+        } else if active {
             let speed_label = match phase {
                 ProgressPhase::Downloading => self.text("下载速度", "Download speed"),
                 ProgressPhase::Merging => self.text("合并速度", "Merge speed"),

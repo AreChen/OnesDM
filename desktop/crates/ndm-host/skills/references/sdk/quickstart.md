@@ -8,8 +8,8 @@
 2. 在与目标桌面版匹配的 OnesDM 源码中，从 `desktop` 目录构建示例并运行宿主契约测试。独立 Rust 项目也可将这个 worker 保存为 `src/main.rs`，依赖同一份源码里的 `ndm-plugin-sdk` crate。其他语言可直接实现逐行 JSON 协议。[OnesDM SDK 源码](https://github.com/AreChen/NDM-Next/tree/main/desktop/crates/ndm-plugin-sdk)
 
    ```sh
-   cargo +1.100.0 build --locked -p ndm-plugin-sdk --example file-copy
-   cargo +1.100.0 test --locked -p ndm-core --test plugin_engine
+   cargo +1.101.0 build --locked -p ndm-plugin-sdk --example file-copy
+   cargo +1.101.0 test --locked -p ndm-core --test plugin_engine
    ```
 
 3. 将示例清单复制并命名为 `plugin.json`，与编译好的 worker 放在同一目录。默认构建产物在 `target/debug/examples/`，设置过 `CARGO_TARGET_DIR` 时从相应目录取。Linux 和 macOS 保留可执行权限，在该目录执行下列命令。每个发布包对应一个平台和架构。

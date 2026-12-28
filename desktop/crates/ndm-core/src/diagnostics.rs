@@ -129,6 +129,9 @@ pub struct HttpDiagnostics {
     pub stage: HttpStage,
     pub http_status: Option<u16>,
     pub range_probe_status: Option<u16>,
+    /// Idle ranges restarted before headers or during a body, including recoveries.
+    pub tail_header_retries: u8,
+    pub tail_body_retries: u8,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub segment_failure: Option<Box<SegmentFailure>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

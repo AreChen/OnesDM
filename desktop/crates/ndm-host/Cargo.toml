@@ -6,7 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
-jsonc-parser = { version = "0.34", features = ["cst"] }
+jsonc-parser = { version = "0.35", features = ["cst"] }
 ndm-core = { path = "../ndm-core" }
 ndm-plugin-sdk = { path = "../ndm-plugin-sdk" }
 reqwest.workspace = true

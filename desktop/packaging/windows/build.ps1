@@ -50,7 +50,7 @@ foreach ($flag in @('--disable-gpl', '--disable-version3', '--disable-nonfree', 
 
 Push-Location $workspace
 try {
-    $metadataText = & cargo +1.100.0 metadata --no-deps --format-version 1 --locked
+    $metadataText = & cargo +1.101.0 metadata --no-deps --format-version 1 --locked
     if ($LASTEXITCODE -ne 0) { throw 'Cargo metadata failed.' }
     $metadata = $metadataText | ConvertFrom-Json
     $package = $metadata.packages | Where-Object { $_.name -eq 'ndm-desktop' }
@@ -63,11 +63,11 @@ try {
     $notices = Join-Path $distribution 'THIRD-PARTY-LICENSES.html'
     $output = Join-Path $distribution "OnesDM.exe"
 
-    $compiler = & rustc +1.100.0 -vV
+    $compiler = & rustc +1.101.0 -vV
     if ($LASTEXITCODE -ne 0 -or ($compiler -notcontains 'host: x86_64-pc-windows-msvc')) {
         throw 'This installer requires the x86_64-pc-windows-msvc Rust host toolchain.'
     }
-    & cargo +1.100.0 build --locked --release
+    & cargo +1.101.0 build --locked --release
     if ($LASTEXITCODE -ne 0) { throw 'Release build failed.' }
 
     foreach ($binary in @('ndm-desktop.exe', 'ndm-host.exe')) {

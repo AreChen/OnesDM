@@ -1,7 +1,7 @@
 use std::{
     collections::VecDeque,
     fmt,
-    io::SeekFrom,
+    io::{Read, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::{
         Arc, RwLock,
@@ -20,8 +20,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::{
     fs,
-    io::{AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWrite, AsyncWriteExt},
-    sync::Mutex,
+    io::{AsyncSeekExt, AsyncWrite, AsyncWriteExt, BufWriter},
+    sync::{Mutex, watch},
     time::Instant,
 };
 use tokio_util::sync::CancellationToken;
@@ -33,12 +33,20 @@ use crate::{
 
 mod repository;
 use repository::Sha256Bytes;
-pub use repository::http_filename_hint;
+pub use repository::{browser_filename, http_filename_hint};
 
 const MAX_CONNECTIONS: usize = 16;
-const RANGE_WAVES: usize = 4;
-const MAX_PARTS: usize = MAX_CONNECTIONS * RANGE_WAVES;
-const MIN_PARALLEL_BYTES: u64 = 32 * 1024;
+const LARGE_TRANSFER: u64 = 512 * 1024 * 1024;
+const MAX_RANGE_WAVES: usize = 8;
+const MAX_PARTS: usize = MAX_CONNECTIONS * MAX_RANGE_WAVES;
+// The first GET doubles as the start of part zero. Keep the probe bounded even
+// when the server supports ranges but has no validator for joining responses.
+const MIN_PARALLEL_BYTES: u64 = 64 * 1024;
+const MAX_PROBE_BYTES: u64 = 256 * 1024;
+const WRITE_BUFFER_BYTES: usize = 256 * 1024;
+// Non-resumable transfers can only recover by starting again. Bound the cost
+// of that retry when a server drops the connection early in the response.
+const FULL_RETRY_LIMIT: u64 = 8 * 1024 * 1024;
 const MIN_QUEUED_PART_BYTES: u64 = 2 * 1024 * 1024;
 
 pub const CHROME_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36";
@@ -301,7 +309,6 @@ impl DownloadProgress {
     }
 
     fn begin_merge(&self) {
-        self.0.merged.store(0, Ordering::Relaxed);
         self.0.phase.store(1, Ordering::Release);
     }
 
@@ -335,18 +342,19 @@ pub async fn execute_http(
     cancel: CancellationToken,
     progress: DownloadProgress,
 ) -> Result<PathBuf> {
-    execute_http_with_title(store, id, options, cancel, progress, || {}).await
+    let task = store.get(id)?.ok_or(Error::NotFound)?;
+    execute_http_with_title(store, &task, options, cancel, progress, || {}).await
 }
 
 pub(crate) async fn execute_http_with_title(
     store: &Store,
-    id: TaskId,
+    task: &crate::Task,
     options: &HttpOptions,
     cancel: CancellationToken,
     progress: DownloadProgress,
     title_changed: impl Fn() + Sync,
 ) -> Result<PathBuf> {
-    let task = store.get(id)?.ok_or(Error::NotFound)?;
+    let id = task.id;
     store.start(id)?;
     let report = |name: &str| {
         if store.set_engine_title(id, name).unwrap_or(false) {
@@ -419,6 +427,7 @@ pub(crate) fn network_client(
         .user_agent(user_agent)
         .connect_timeout(Duration::from_secs(30))
         .read_timeout(Duration::from_secs(30))
+        .http2_adaptive_window(true)
         .redirect(reqwest::redirect::Policy::none())
         .referer(false);
     if mode == ProxyMode::TunDirect {
@@ -455,11 +464,17 @@ struct HttpTrace<'a> {
     details: HttpDiagnostics,
     linked_sha256: Option<Sha256Bytes>,
     retries: u32,
+    tail: Option<Arc<TailWatch>>,
 }
 
 impl HttpTrace<'_> {
     fn record(&self) {
-        *self.progress.0.http.write().unwrap() = Some(self.details.clone());
+        let mut details = self.details.clone();
+        if let Some(tail) = &self.tail {
+            details.tail_header_retries = tail.headers.load(Ordering::Relaxed);
+            details.tail_body_retries = tail.body.load(Ordering::Relaxed);
+        }
+        *self.progress.0.http.write().unwrap() = Some(details);
     }
 
     fn stage(&mut self, stage: HttpStage) {
@@ -478,13 +493,15 @@ impl HttpTrace<'_> {
         self.details.redirect_count = 0;
         self.details.effective_proxy = None;
         self.stage(stage);
-        let mut retries = 0;
+        let mut retries = self.retries;
+        let tail = self.tail.clone().filter(|_| stage == HttpStage::Segment);
         let result = send_observed(
             client,
             builder,
             cancel,
             &mut retries,
             false,
+            tail.as_deref(),
             |url, response, redirects| {
                 let status = response.map(Response::status);
                 if stage == HttpStage::RangeProbe
@@ -505,7 +522,7 @@ impl HttpTrace<'_> {
             },
         )
         .await;
-        self.retries += retries;
+        self.retries = retries;
         result
     }
 }
@@ -544,7 +561,14 @@ fn part_count(total: u64, connections: usize, request_time: Duration) -> usize {
     // so slow redirects/RTTs do not turn a medium file into many small GETs.
     let part_floor = (request_time.as_millis() * 64 * 1024)
         .clamp(MIN_QUEUED_PART_BYTES as u128, 64 * 1024 * 1024) as u64;
-    let waves = (total / (part_floor * slots)).clamp(1, RANGE_WAVES as u64);
+    // Feed the destination writer sooner on large transfers. Keep the same
+    // connection limit and let probe latency cap the number of requests.
+    let (floor, max_waves) = if total >= LARGE_TRANSFER {
+        (part_floor.max(4 * 1024 * 1024), MAX_RANGE_WAVES as u64)
+    } else {
+        (part_floor, 4)
+    };
+    let waves = (total / (floor * slots)).clamp(1, max_waves);
     (slots * waves) as usize
 }
 
@@ -607,6 +631,7 @@ async fn download_http_with_progress(
 ) -> Result<PathBuf> {
     progress.0.downloaded.store(0, Ordering::Relaxed);
     progress.0.transferred.store(0, Ordering::Relaxed);
+    progress.0.merged.store(0, Ordering::Relaxed);
     progress.0.phase.store(0, Ordering::Release);
     progress.set_total(None);
     let routing = if context.client.is_none() {
@@ -624,6 +649,7 @@ async fn download_http_with_progress(
         details: HttpDiagnostics::default(),
         linked_sha256: None,
         retries: 0,
+        tail: None,
     };
     trace.record();
     let client = match context.client {
@@ -656,6 +682,27 @@ async fn download_http_with_progress(
     crate::cache::validate_directory(&work_dir)?;
     let limiter = RateLimiter::new(options.max_bytes_per_second);
 
+    let manifest_path = work_dir.join("resume.bin");
+    // Never re-download a saved prefix just to establish the resource identity.
+    // With one worker an open-ended response can be streamed to EOF directly.
+    let connections = options.max_connections.clamp(1, MAX_CONNECTIONS);
+    let probe_bytes = if fs::try_exists(&manifest_path).await? {
+        1
+    } else if connections == 1 {
+        u64::MAX
+    } else if let Some(size) = request.expected_size {
+        // A known browser/installer length lets the first GET cover the first
+        // part exactly. Budget for the most parts we could schedule at any RTT.
+        let parts = part_count(size, connections, Duration::ZERO);
+        (size / parts as u64).clamp(MIN_PARALLEL_BYTES, MAX_PROBE_BYTES)
+    } else {
+        MIN_PARALLEL_BYTES
+    };
+    let probe_range = if probe_bytes == u64::MAX {
+        "bytes=0-".to_owned()
+    } else {
+        format!("bytes=0-{}", probe_bytes - 1)
+    };
     let probe_started = Instant::now();
     let probe = trace
         .send(
@@ -664,7 +711,7 @@ async fn download_http_with_progress(
             client
                 .get(&request.url)
                 .headers(headers.clone())
-                .header(header::RANGE, "bytes=0-0"),
+                .header(header::RANGE, probe_range),
             &cancel,
         )
         .await?;
@@ -701,17 +748,12 @@ async fn download_http_with_progress(
         discovered_filename = name.or_else(|| response_basename(response));
     };
     observe_name(&probe);
-    let range_total = if probe.status() == StatusCode::PARTIAL_CONTENT {
-        probe
-            .headers()
-            .get(header::CONTENT_RANGE)
-            .and_then(|v| v.to_str().ok())
-            .and_then(parse_content_range)
-            .filter(|&(start, end, total)| start == 0 && end == 0 && total > 0)
-            .map(|(_, _, total)| total)
+    let probe_range = if probe.status() == StatusCode::PARTIAL_CONTENT {
+        response_content_range(&probe).filter(|&(start, end, _)| start == 0 && end < probe_bytes)
     } else {
         None
     };
+    let range_total = probe_range.map(|(_, _, total)| total);
     if let (Some(expected), Some(total)) = (request.expected_size, range_total)
         && expected != total
     {
@@ -746,17 +788,16 @@ async fn download_http_with_progress(
     });
     trace.record();
 
-    let assembled = work_dir.join("assembled.part");
+    let mut assembled = work_dir.join("assembled.part");
+    let mut merged = None;
+    let mut full = None;
     if let Some((total, validator)) = ranged {
         let resource_url = if digest.is_some() {
             source.as_str().to_owned()
         } else {
             range_resource_key(trace.details.redirect_count > 0, probe.url())
         };
-        drop(probe);
         progress.set_total(Some(total));
-        let connections = options.max_connections.clamp(1, MAX_CONNECTIONS);
-        let manifest_path = work_dir.join("resume.bin");
         let existing = std::fs::read(&manifest_path)
             .ok()
             .and_then(|bytes| secrets::unprotect(&bytes).ok())
@@ -785,6 +826,19 @@ async fn download_http_with_progress(
             file.sync_all().await?;
             manifest
         };
+        let redirect = (trace.details.redirect_count > 0
+            && probe.url().origin() != source.origin()
+            && probe.url().username().is_empty()
+            && probe.url().password().is_none()
+            && (probe.url().scheme() == "https" || source.scheme() == "http"))
+            .then(|| RangeRedirect {
+                url: probe.url().clone(),
+                headers: redirect_headers(&headers, HeaderMap::new()),
+                stale: AtomicBool::new(false),
+            });
+        let initial = probe_range
+            .filter(|&(_, end, _)| !resuming && probe_bytes > 1 && end < manifest.bounds(0).end)
+            .map(|(_, end, _)| (probe, end));
         let segment_cancel = cancel.child_token();
         let segments = progress.replace_segments((0..manifest.parts).map(|index| {
             let range = manifest.bounds(index);
@@ -808,13 +862,38 @@ async fn download_http_with_progress(
             client: &client,
             url: &request.url,
             headers: &headers,
+            redirect,
             manifest: &manifest,
+            probe_time,
             limiter: &limiter,
             cancel: &segment_cancel,
         };
-        let result = source
-            .download(&work_dir, &segments, connections, &mut trace)
-            .await;
+        let single = manifest.parts == 1 && matches!(manifest.validator, RangeValidator::Etag(_));
+        let (ready, prefix) = watch::channel(0);
+        // Join both sides even on fallback: no reader may outlive its parts.
+        let transfer = source.download(
+            &work_dir,
+            &segments,
+            connections,
+            initial,
+            &mut trace,
+            (!single).then_some(ready),
+        );
+        let (result, assembly) = tokio::join!(transfer, async {
+            if single {
+                return Ok(None);
+            }
+            assemble_segments(
+                &work_dir,
+                &request.destination,
+                &manifest,
+                &segment_cancel,
+                &progress,
+                prefix,
+            )
+            .await
+            .map(Some)
+        });
         if cancel.is_cancelled() {
             return Err(Error::Cancelled);
         }
@@ -824,41 +903,33 @@ async fn download_http_with_progress(
                     return Err(error);
                 }
                 trace.details.range_mode = Some(HttpRangeMode::SegmentFallback);
+                progress.0.merged.store(0, Ordering::Relaxed);
                 progress.0.downloaded.store(0, Ordering::Relaxed);
                 let response = trace
                     .send(
                         HttpStage::FullDownload,
                         &client,
-                        client.get(&request.url).headers(headers),
+                        client.get(&request.url).headers(headers.clone()),
                         &cancel,
                     )
                     .await?;
                 observe_name(&response);
-                let fallback = download_full(
-                    response,
-                    &assembled,
-                    &limiter,
-                    &cancel,
-                    expected_size,
-                    digest,
-                    &mut trace,
-                )
-                .await;
-                if matches!(fallback, Err(Error::ChecksumMismatch)) {
-                    clear_parts(&work_dir).await?;
-                }
-                fallback?;
+                full = Some(response);
+            }
+            Ok(()) if single => {
+                // The only part is already length-checked and synced by its writer.
+                // A digest-bound resume still needs a whole-file verification pass.
+                assembled = work_dir.join("segment-0.part");
+                progress.finalize();
             }
             Ok(()) => {
-                trace.stage(HttpStage::IntegrityCheck);
-                let result =
-                    assemble_segments(&work_dir, &assembled, &manifest, &cancel, &progress).await;
-                if matches!(result, Err(Error::ChecksumMismatch)) {
+                if matches!(assembly, Err(Error::ChecksumMismatch)) {
                     clear_parts(&work_dir).await?;
                     progress.0.downloaded.store(0, Ordering::Relaxed);
+                    progress.0.merged.store(0, Ordering::Relaxed);
                     progress.replace_segments([]);
                 }
-                result?;
+                merged = assembly?;
             }
         }
     } else {
@@ -881,7 +952,9 @@ async fn download_http_with_progress(
         } else {
             None
         };
-        let response = if probe.status() == StatusCode::OK {
+        let whole_probe = probe.status() == StatusCode::OK
+            || probe_range.is_some_and(|(_, end, total)| end + 1 == total);
+        let response = if whole_probe {
             probe
         } else if probe.status() == StatusCode::PARTIAL_CONTENT
             || range_failure_can_retry_full(&Error::HttpStatus(probe.status().as_u16()))
@@ -891,21 +964,21 @@ async fn download_http_with_progress(
                 .send(
                     HttpStage::FullDownload,
                     &client,
-                    client.get(&request.url).headers(headers),
+                    client.get(&request.url).headers(headers.clone()),
                     &cancel,
                 )
                 .await?
         } else {
             return Err(Error::HttpStatus(probe.status().as_u16()));
         };
-        // A 200 probe is also the full response.
-        if trace.details.range_probe_status != Some(200) {
+        if !whole_probe {
             observe_name(&response);
         }
         // An unvalidated attachment can change between GETs. If this is a
         // new snapshot of the same attachment, validate its own declared length.
         // A shorter response with the same modification date still fails.
-        if let Some((url, modified, attachment, previous_length)) = snapshot
+        if !whole_probe
+            && let Some((url, modified, attachment, previous_length)) = snapshot
             && response.url() == &url
             && response.headers().get(header::CONTENT_DISPOSITION) == Some(&attachment)
             && let Some(updated) = response.headers().get(header::LAST_MODIFIED)
@@ -914,23 +987,57 @@ async fn download_http_with_progress(
         {
             expected_size = Some(length);
         }
-        download_full(
-            response,
-            &assembled,
-            &limiter,
-            &cancel,
-            expected_size,
-            digest,
-            &mut trace,
-        )
-        .await?;
+        full = Some(response);
+    }
+    if let Some(mut response) = full {
+        let mut retried = false;
+        loop {
+            let size = expected_size.or(response.content_length());
+            let sha256 = digest.or_else(|| repository::representation_digest(response.headers()));
+            let result = download_full(
+                response, &assembled, &limiter, &cancel, size, sha256, &mut trace,
+            )
+            .await;
+            if matches!(result, Err(Error::ChecksumMismatch)) {
+                clear_parts(&work_dir).await?;
+            }
+            if retried
+                || !matches!(result, Err(Error::Network(_)))
+                || progress.0.downloaded.load(Ordering::Relaxed) >= FULL_RETRY_LIMIT
+            {
+                result?;
+                break;
+            }
+            // A plain GET starts a new snapshot. Never append bytes from a new
+            // response to an unvalidated one, or lose a previously known hash.
+            retried = true;
+            expected_size = size;
+            digest = sha256;
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(Error::Cancelled),
+                _ = tokio::time::sleep(Duration::from_millis(200)) => {}
+            }
+            response = trace
+                .send(
+                    HttpStage::FullDownload,
+                    &client,
+                    client.get(&request.url).headers(headers.clone()),
+                    &cancel,
+                )
+                .await?;
+            observe_name(&response);
+            progress.0.downloaded.store(0, Ordering::Relaxed);
+            progress.replace_segments([]);
+        }
     }
     if cancel.is_cancelled() {
         return Err(Error::Cancelled);
     }
     trace.stage(HttpStage::IntegrityCheck);
+    let assembled = merged.as_deref().unwrap_or(&assembled);
     if let Some(size) = expected_size
-        && fs::metadata(&assembled).await?.len() != size
+        && fs::metadata(assembled).await?.len() != size
     {
         return Err(Error::InvalidHttpResponse);
     }
@@ -942,7 +1049,7 @@ async fn download_http_with_progress(
     );
     trace.stage(HttpStage::Publish);
     let target = publish_download(
-        &assembled,
+        assembled,
         &request.destination,
         &filename,
         &progress,
@@ -967,59 +1074,116 @@ fn range_failure_can_retry_full(error: &Error) -> bool {
 
 async fn assemble_segments(
     work_dir: &Path,
-    assembled: &Path,
+    destination: &Path,
     manifest: &ResumeManifest,
     cancel: &CancellationToken,
     progress: &DownloadProgress,
-) -> Result<()> {
-    progress.begin_merge();
-    let mut merged = fs::File::create(assembled).await?;
-    let mut buffer = vec![0_u8; 256 * 1024];
-    let mut hasher = matches!(manifest.validator, RangeValidator::Digest { .. }).then(Sha256::new);
-    for index in 0..manifest.parts {
-        let mut part = fs::File::open(work_dir.join(format!("segment-{index}.part"))).await?;
-        copy_segment(
-            &mut part,
-            &mut merged,
-            &mut buffer,
-            cancel,
-            progress,
-            hasher.as_mut(),
-        )
-        .await?;
+    mut ready: watch::Receiver<usize>,
+) -> Result<tempfile::TempPath> {
+    let mut next = 0;
+    let mut output = None;
+    let mut flushed = 0;
+    let total = manifest.total;
+    let flush_bytes = if total >= LARGE_TRANSFER { 32 } else { 64 } * 1024 * 1024;
+    let digest = match manifest.validator {
+        RangeValidator::Etag(_) => None,
+        RangeValidator::Digest { sha256 } => Some(sha256),
+    };
+    // Coalesce updates while the disk is busy. Never tie up a blocking pool
+    // thread waiting for the network, or buffer out-of-order data in memory.
+    while next < manifest.parts {
+        let end = *ready
+            .wait_for(|&n| n > next)
+            .await
+            .map_err(|_| Error::Cancelled)?;
+        let work_dir = work_dir.to_owned();
+        let destination = destination.to_owned();
+        let (cancel, progress) = (cancel.clone(), progress.clone());
+        // Windows can otherwise keep the entire staged file dirty until
+        // sync_all, deferring the physical writes until after the last GET.
+        let staged = manifest.bounds(end - 1).end;
+        let flush = cfg!(windows) && end < manifest.parts && staged - flushed >= flush_bytes;
+        if flush {
+            flushed = staged;
+        }
+        let bounds = (next..end)
+            .map(|i| (i, manifest.bounds(i)))
+            .collect::<Vec<_>>();
+        output = Some(
+            tokio::task::spawn_blocking(move || -> Result<_> {
+                let (mut merged, mut buffer, mut hasher) = match output {
+                    Some(previous) => previous,
+                    None => (
+                        staging_file(&destination)?,
+                        vec![0_u8; 1024 * 1024],
+                        digest.map(|_| Sha256::new()),
+                    ),
+                };
+                for (index, expected) in bounds {
+                    if cancel.is_cancelled() {
+                        return Err(Error::Cancelled);
+                    }
+                    let mut part =
+                        std::fs::File::open(work_dir.join(format!("segment-{index}.part")))?;
+                    if part.metadata()?.len() != expected.end - expected.start {
+                        return Err(Error::InvalidHttpResponse);
+                    }
+                    copy_segment(
+                        &mut part,
+                        merged.as_file_mut(),
+                        &mut buffer,
+                        &cancel,
+                        &progress,
+                        hasher.as_mut(),
+                    )?;
+                }
+                if flush {
+                    merged.as_file().sync_data()?;
+                }
+                Ok((merged, buffer, hasher))
+            })
+            .await
+            .map_err(std::io::Error::other)??,
+        );
+        next = end;
     }
+    let (merged, _, hasher) = output.ok_or(Error::InvalidHttpResponse)?;
     progress.finalize();
-    merged.flush().await?;
-    if merged.metadata().await?.len() != manifest.total {
-        return Err(Error::InvalidHttpResponse);
-    }
-    if let (Some(hasher), RangeValidator::Digest { sha256 }) = (hasher, &manifest.validator)
-        && <Sha256Bytes>::from(hasher.finalize()) != *sha256
-    {
-        return Err(Error::ChecksumMismatch);
-    }
-    merged.sync_all().await?;
-    Ok(())
+    tokio::task::spawn_blocking(move || {
+        if merged.as_file().metadata()?.len() != total {
+            return Err(Error::InvalidHttpResponse);
+        }
+        if let (Some(hasher), Some(sha256)) = (hasher, digest)
+            && <Sha256Bytes>::from(hasher.finalize()) != sha256
+        {
+            return Err(Error::ChecksumMismatch);
+        }
+        merged.as_file().sync_all()?;
+        Ok(merged.into_temp_path())
+    })
+    .await
+    .map_err(std::io::Error::other)?
 }
 
-async fn copy_segment(
-    input: &mut (impl AsyncRead + Unpin),
-    output: &mut (impl AsyncWrite + Unpin),
+#[optimize(speed)]
+fn copy_segment(
+    input: &mut impl Read,
+    output: &mut impl Write,
     buffer: &mut [u8],
     cancel: &CancellationToken,
     progress: &DownloadProgress,
     mut hasher: Option<&mut Sha256>,
 ) -> Result<()> {
     loop {
-        let count = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => return Err(Error::Cancelled),
-            count = input.read(buffer) => count?,
-        };
-        if count == 0 {
-            break;
+        if cancel.is_cancelled() {
+            return Err(Error::Cancelled);
         }
-        output.write_all(&buffer[..count]).await?;
+        let count = match input.read(buffer) {
+            Ok(0) => break,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            result => result?,
+        };
+        output.write_all(&buffer[..count])?;
         if let Some(h) = hasher.as_mut() {
             h.update(&buffer[..count]);
         }
@@ -1037,10 +1201,14 @@ async fn download_full(
     sha256: Option<Sha256Bytes>,
     trace: &mut HttpTrace<'_>,
 ) -> Result<()> {
-    if response.status() != StatusCode::OK {
+    if response.status() != StatusCode::OK
+        && !(response.status() == StatusCode::PARTIAL_CONTENT
+            && response_content_range(&response).is_some_and(|(start, end, total)| {
+                start == 0 && end + 1 == total && Some(total) == expected_size
+            }))
+    {
         return Err(Error::HttpStatus(response.status().as_u16()));
     }
-    let sha256 = sha256.or_else(|| repository::representation_digest(response.headers()));
     trace.stage(HttpStage::FullDownload);
     let progress = trace.progress;
     let expected = response.content_length();
@@ -1050,17 +1218,11 @@ async fn download_full(
         trace.stage(HttpStage::IntegrityCheck);
         return Err(Error::InvalidHttpResponse);
     }
-    let maximum = match (expected, expected_size) {
-        (Some(a), Some(b)) => Some(a.min(b)),
-        (Some(a), None) | (None, Some(a)) => Some(a),
-        (None, None) => None,
-    };
-    progress.set_total(expected.or(expected_size));
-    let segment = progress
-        .replace_segments([expected.or(expected_size)])
-        .remove(0);
+    let maximum = expected.or(expected_size);
+    progress.set_total(maximum);
+    let segment = progress.replace_segments([maximum]).remove(0);
     let _active = SegmentState::activate(&segment);
-    let mut file = fs::File::create(assembled).await?;
+    let mut file = BufWriter::with_capacity(WRITE_BUFFER_BYTES, fs::File::create(assembled).await?);
     let result = write_response(
         response,
         &mut file,
@@ -1068,7 +1230,11 @@ async fn download_full(
         cancel,
         progress,
         Some(&segment),
-        BodyIntegrity { maximum, sha256 },
+        BodyIntegrity {
+            maximum,
+            sha256,
+            tail: None,
+        },
     )
     .await;
     if result.is_ok() {
@@ -1089,14 +1255,11 @@ async fn download_full(
         return Err(Error::ChecksumMismatch);
     }
     let written = result?;
-    if expected
-        .or(expected_size)
-        .is_some_and(|expected| expected != written)
-    {
+    if maximum.is_some_and(|expected| expected != written) {
         trace.stage(HttpStage::IntegrityCheck);
         return Err(Error::InvalidHttpResponse);
     }
-    file.sync_all().await?;
+    file.get_ref().sync_all().await?;
     Ok(())
 }
 
@@ -1181,7 +1344,7 @@ pub(crate) async fn send_media(
     builder: reqwest::RequestBuilder,
     cancel: &CancellationToken,
 ) -> Result<Response> {
-    send_observed(client, builder, cancel, &mut 0, true, |_, _, _| {}).await
+    send_observed(client, builder, cancel, &mut 0, true, None, |_, _, _| {}).await
 }
 
 async fn send(
@@ -1189,7 +1352,7 @@ async fn send(
     builder: reqwest::RequestBuilder,
     cancel: &CancellationToken,
 ) -> Result<Response> {
-    send_observed(client, builder, cancel, &mut 0, false, |_, _, _| {}).await
+    send_observed(client, builder, cancel, &mut 0, false, None, |_, _, _| {}).await
 }
 
 async fn send_observed(
@@ -1198,14 +1361,14 @@ async fn send_observed(
     cancel: &CancellationToken,
     retries: &mut u32,
     media: bool,
+    tail: Option<&TailWatch>,
     mut observe: impl FnMut(&reqwest::Url, Option<&Response>, u8),
 ) -> Result<Response> {
     let mut request = builder.build().map_err(network)?;
     for redirects in 0..=10 {
         let previous = request.url().clone();
-        let mut next_request = request.try_clone().ok_or(Error::InvalidHttpResponse)?;
         observe(&previous, None, redirects);
-        let response = send_with_retries(client, &request, cancel, retries).await?;
+        let response = send_with_retries(client, &request, cancel, retries, tail).await?;
         observe(response.url(), Some(&response), redirects);
         if !matches!(
             response.status(),
@@ -1228,27 +1391,30 @@ async fn send_observed(
             return Err(Error::InvalidHttpResponse);
         }
         if next.origin() != previous.origin() {
-            let mut safe = if media {
-                media_headers(next_request.headers(), &previous, &next)
+            let safe = if media {
+                media_headers(request.headers(), &previous, &next)
             } else {
                 HeaderMap::new()
             };
-            for name in [
-                header::RANGE,
-                header::IF_RANGE,
-                header::USER_AGENT,
-                header::ACCEPT_ENCODING,
-            ] {
-                if let Some(value) = next_request.headers().get(&name) {
-                    safe.insert(name, value.clone());
-                }
-            }
-            *next_request.headers_mut() = safe;
+            *request.headers_mut() = redirect_headers(request.headers(), safe);
         }
-        *next_request.url_mut() = next;
-        request = next_request;
+        *request.url_mut() = next;
     }
     Err(Error::InvalidHttpResponse)
+}
+
+fn redirect_headers(headers: &HeaderMap, mut safe: HeaderMap) -> HeaderMap {
+    for name in [
+        header::RANGE,
+        header::IF_RANGE,
+        header::USER_AGENT,
+        header::ACCEPT_ENCODING,
+    ] {
+        if let Some(value) = headers.get(&name) {
+            safe.insert(name, value.clone());
+        }
+    }
+    safe
 }
 
 async fn send_with_retries(
@@ -1256,6 +1422,7 @@ async fn send_with_retries(
     request: &reqwest::Request,
     cancel: &CancellationToken,
     retries: &mut u32,
+    tail: Option<&TailWatch>,
 ) -> Result<Response> {
     for attempt in 0..3 {
         if attempt > 0 {
@@ -1266,6 +1433,8 @@ async fn send_with_retries(
             biased;
             _ = cancel.cancelled() => return Err(Error::Cancelled),
             response = client.execute(outgoing) => response,
+            // Only time the live request. Never interrupt Retry-After or backoff.
+            _ = TailWatch::stalled(tail, |w| &w.headers), if *retries == 0 => continue,
         };
         let backoff = Duration::from_millis(200 * (1 << attempt));
         let delay = match response {
@@ -1389,13 +1558,64 @@ pub(crate) fn parse_content_range(value: &str) -> Option<(u64, u64, u64)> {
     (start <= end && end < total).then_some((start, end, total))
 }
 
+fn response_content_range(response: &Response) -> Option<(u64, u64, u64)> {
+    response
+        .headers()
+        .get(header::CONTENT_RANGE)?
+        .to_str()
+        .ok()
+        .and_then(parse_content_range)
+}
+
+// A dormant request can already be in flight when the last few parts are
+// left. Wake those requests without imposing a short timeout on the whole
+// transfer. Each worker spends at most one of its existing retries early.
+struct TailWatch {
+    armed: CancellationToken,
+    idle: Duration,
+    headers: AtomicU8,
+    body: AtomicU8,
+}
+
+impl TailWatch {
+    fn new(probe_time: Duration) -> Self {
+        Self {
+            armed: CancellationToken::new(),
+            idle: probe_time
+                .saturating_mul(6)
+                .clamp(Duration::from_secs(3), Duration::from_secs(12)),
+            headers: AtomicU8::new(0),
+            body: AtomicU8::new(0),
+        }
+    }
+
+    async fn stalled(watch: Option<&Self>, counter: fn(&Self) -> &AtomicU8) {
+        let Some(watch) = watch else {
+            return std::future::pending().await;
+        };
+        tokio::time::sleep(watch.idle).await;
+        watch.armed.cancelled().await;
+        counter(watch).fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 struct RangeSource<'a> {
     client: &'a Client,
     url: &'a str,
     headers: &'a HeaderMap,
+    redirect: Option<RangeRedirect>,
     manifest: &'a ResumeManifest,
+    probe_time: Duration,
     limiter: &'a RateLimiter,
     cancel: &'a CancellationToken,
+}
+
+// Only keep the probe's cross-origin target for this transfer. Never forward
+// the origin's private headers or persist the shortcut for a future resume.
+struct RangeRedirect {
+    url: Url,
+    headers: HeaderMap,
+    stale: AtomicBool,
 }
 
 enum RangeOutcome {
@@ -1404,16 +1624,66 @@ enum RangeOutcome {
 }
 
 impl RangeSource<'_> {
+    async fn request_range(
+        &self,
+        start: u64,
+        end: u64,
+        trace: &mut HttpTrace<'_>,
+    ) -> Result<(Response, bool)> {
+        let request = |url: &str, headers: &HeaderMap| {
+            let mut request = self
+                .client
+                .get(url)
+                .headers(headers.clone())
+                .header(header::RANGE, format!("bytes={start}-{end}"));
+            if let RangeValidator::Etag(etag) = &self.manifest.validator {
+                request = request.header(header::IF_RANGE, etag);
+            }
+            request
+        };
+        if let Some(target) = &self.redirect
+            && !target.stale.load(Ordering::Relaxed)
+        {
+            let direct = request(target.url.as_str(), &target.headers);
+            let response = trace
+                .send(HttpStage::Segment, self.client, direct, self.cancel)
+                .await?;
+            // A short-lived or range-specific redirect may require a fresh
+            // location. Respect throttling and retry budgets at the target.
+            if !matches!(
+                response.status().as_u16(),
+                400 | 401 | 403 | 404 | 405 | 410 | 416
+            ) || response.headers().contains_key(header::RETRY_AFTER)
+            {
+                return Ok((response, true));
+            }
+            target.stale.store(true, Ordering::Relaxed);
+        }
+        let original = request(self.url, self.headers);
+        let response = trace
+            .send(HttpStage::Segment, self.client, original, self.cancel)
+            .await?;
+        Ok((response, false))
+    }
+
     async fn download(
         &self,
         directory: &Path,
         segments: &[Arc<SegmentState>],
         connections: usize,
+        mut initial: Option<(Response, u64)>,
         trace: &mut HttpTrace<'_>,
+        ready: Option<watch::Sender<usize>>,
     ) -> Result<()> {
+        let mut complete = [false; MAX_PARTS];
+        let mut prefix = 0;
         let mut pending: VecDeque<_> = (0..segments.len()).collect();
         let mut transfers = FuturesUnordered::new();
         let mut limit = connections.min(segments.len());
+        trace.tail = (limit > 1).then(|| Arc::new(TailWatch::new(self.probe_time)));
+        let tail_size = (segments.len() / 8)
+            .clamp(1, 3)
+            .min(limit.saturating_sub(1));
         let mut rate_limited = None;
         let mut first_error = None;
         let mut completed_request = false;
@@ -1424,9 +1694,16 @@ impl RangeSource<'_> {
             {
                 let part = directory.join(format!("segment-{index}.part"));
                 let range = self.manifest.bounds(index);
+                let prefix = initial.take();
                 let mut segment_trace = trace.clone();
+                if limit == 1 {
+                    // A 429 can switch the queue to serial delivery.
+                    segment_trace.tail = None;
+                }
                 segment_trace.details.stage = HttpStage::Segment;
-                segment_trace.details.http_status = None;
+                if prefix.is_none() {
+                    segment_trace.details.http_status = None;
+                }
                 transfers.push(async move {
                     segment_trace.retries = 0;
                     let mut issue = SegmentFailure {
@@ -1451,6 +1728,7 @@ impl RangeSource<'_> {
                         .fetch(
                             part,
                             range,
+                            prefix,
                             &segments[index],
                             &mut segment_trace,
                             &mut issue,
@@ -1479,9 +1757,30 @@ impl RangeSource<'_> {
             }
             match result {
                 Ok(RangeOutcome::Complete) => {
+                    // Only advertise closed, synced parts. A full byte counter alone
+                    // does not mean the response passed its final length check.
+                    complete[index] = true;
+                    if let Some(ready) = &ready
+                        && index == prefix
+                    {
+                        while prefix < segments.len() && complete[prefix] {
+                            prefix += 1;
+                        }
+                        if prefix == segments.len() {
+                            trace.progress.begin_merge();
+                        }
+                        ready.send_replace(prefix);
+                    }
                     if details.http_status.is_some() {
                         trace.details = details;
                         completed_request = true;
+                    }
+                    if pending.is_empty()
+                        && limit > 1
+                        && transfers.len() <= tail_size
+                        && let Some(watch) = &trace.tail
+                    {
+                        watch.armed.cancel();
                     }
                 }
                 Ok(RangeOutcome::RateLimited) if limit != 1 => {
@@ -1516,6 +1815,9 @@ impl RangeSource<'_> {
             trace.record();
             return Err(error);
         }
+        if ready.is_some() && prefix == segments.len() {
+            trace.stage(HttpStage::IntegrityCheck);
+        }
         Ok(())
     }
 
@@ -1523,13 +1825,13 @@ impl RangeSource<'_> {
         &self,
         part: PathBuf,
         range: std::ops::Range<u64>,
+        mut initial: Option<(Response, u64)>,
         segment: &Arc<SegmentState>,
         trace: &mut HttpTrace<'_>,
         issue: &mut SegmentFailure,
     ) -> Result<RangeOutcome> {
         let progress = trace.progress;
         let length = range.end - range.start;
-        let end = range.end - 1;
         // One worker owns each part. Open it for writing so Windows can also
         // truncate an oversized response back to the last validated offset.
         let mut file = fs::OpenOptions::new()
@@ -1548,12 +1850,9 @@ impl RangeSource<'_> {
             issue.issue = SegmentIssue::LocalOffset;
             return Err(Error::InvalidHttpResponse);
         }
-        if present == length {
-            file.sync_data().await?;
-            return Ok(RangeOutcome::Complete);
-        }
         let _active = SegmentState::activate(segment);
-        for attempt in 0..3 {
+        let mut attempt = 0;
+        loop {
             if present == length {
                 file.sync_data().await?;
                 return Ok(RangeOutcome::Complete);
@@ -1565,25 +1864,17 @@ impl RangeSource<'_> {
             issue.strong_etag = false;
             issue.etag_matches = None;
             issue.final_url_matches = None;
-            if attempt > 0 {
-                trace.retries += 1;
-            }
-            let mut request = self
-                .client
-                .get(self.url)
-                .headers(self.headers.clone())
-                .header(header::RANGE, format!("bytes={range_start}-{end}"));
-            if let RangeValidator::Etag(etag) = &self.manifest.validator {
-                request = request.header(header::IF_RANGE, etag);
-            }
-            let response = trace
-                .send(HttpStage::Segment, self.client, request, self.cancel)
-                .await?;
-            issue.response_range = response
-                .headers()
-                .get(header::CONTENT_RANGE)
-                .and_then(|v| v.to_str().ok())
-                .and_then(parse_content_range);
+            let (response, end, reused_redirect) = if let Some((response, end)) = initial.take() {
+                debug_assert_eq!(range_start, 0);
+                trace.stage(HttpStage::Segment);
+                (response, end, false)
+            } else {
+                let end = range.end - 1;
+                let (response, reused) = self.request_range(range_start, end, trace).await?;
+                (response, end, reused)
+            };
+            issue.end = end;
+            issue.response_range = response_content_range(&response);
             issue.content_length = response
                 .headers()
                 .get(header::CONTENT_LENGTH)
@@ -1594,8 +1885,10 @@ impl RangeSource<'_> {
             if let RangeValidator::Etag(expected) = &self.manifest.validator {
                 issue.etag_matches = Some(etag.as_ref() == Some(expected));
                 issue.final_url_matches = Some(
-                    range_resource_key(trace.details.redirect_count > 0, response.url())
-                        == self.manifest.resource_url,
+                    range_resource_key(
+                        reused_redirect || trace.details.redirect_count > 0,
+                        response.url(),
+                    ) == self.manifest.resource_url,
                 );
             }
             if response.status() == StatusCode::TOO_MANY_REQUESTS
@@ -1626,24 +1919,28 @@ impl RangeSource<'_> {
                 trace.stage(HttpStage::IntegrityCheck);
                 return Err(Error::InvalidHttpResponse);
             }
+            let expected_bytes = end - range_start + 1;
+            let mut writer = BufWriter::with_capacity(WRITE_BUFFER_BYTES, &mut file);
             let result = write_response(
                 response,
-                &mut file,
+                &mut writer,
                 self.limiter,
                 self.cancel,
                 progress,
                 Some(segment),
                 BodyIntegrity {
-                    maximum: Some(length - present),
+                    maximum: Some(expected_bytes),
                     sha256: None,
+                    tail: trace.tail.as_deref().filter(|_| trace.retries == 0),
                 },
             )
             .await;
-            file.flush().await?;
+            // A cancelled transfer or a disconnected peer must leave the same
+            // validated prefix on disk that the progress counters advertise.
+            writer.flush().await?;
             match result {
-                Ok(written) if written == length - present => {
-                    file.sync_data().await?;
-                    return Ok(RangeOutcome::Complete);
+                Ok(written) if written == expected_bytes => {
+                    present += written;
                 }
                 // A chunked response can end early with clean EOF. The same validated
                 // prefix can be resumed after either clean truncation or a socket error.
@@ -1653,11 +1950,13 @@ impl RangeSource<'_> {
                         return Err(Error::InvalidHttpResponse);
                     }
                     present = next_present;
+                    trace.retries += 1;
                     tokio::select! {
                         biased;
                         _ = self.cancel.cancelled() => return Err(Error::Cancelled),
                         _ = tokio::time::sleep(Duration::from_millis(200 * (1 << attempt))) => {}
                     }
+                    attempt += 1;
                 }
                 Ok(_) => {
                     issue.issue = SegmentIssue::ShortBody;
@@ -1681,23 +1980,23 @@ impl RangeSource<'_> {
                 Err(error) => return Err(error),
             }
         }
-        Err(Error::InvalidHttpResponse)
     }
 }
 
-struct BodyIntegrity {
+struct BodyIntegrity<'a> {
     maximum: Option<u64>,
     sha256: Option<Sha256Bytes>,
+    tail: Option<&'a TailWatch>,
 }
 
 async fn write_response(
     response: Response,
-    file: &mut fs::File,
+    file: &mut (impl AsyncWrite + Unpin),
     limiter: &RateLimiter,
     cancel: &CancellationToken,
     progress: &DownloadProgress,
     segment: Option<&SegmentState>,
-    integrity: BodyIntegrity,
+    integrity: BodyIntegrity<'_>,
 ) -> Result<u64> {
     let mut body = response.bytes_stream();
     let mut total = 0u64;
@@ -1710,6 +2009,10 @@ async fn write_response(
                 return Err(Error::Cancelled);
             }
             chunk = body.next() => chunk,
+            // End only an incomplete ranged response. The caller flushes the
+            // writer and revalidates the exact missing suffix before appending.
+            _ = TailWatch::stalled(integrity.tail, |w| &w.body), if integrity.tail.is_some()
+                && integrity.maximum.is_some_and(|limit| total < limit) => return Ok(total),
         };
         let Some(chunk) = chunk else { break };
         let chunk = chunk.map_err(network)?;
@@ -1722,6 +2025,11 @@ async fn write_response(
         }
         limiter.wait(chunk.len(), cancel).await?;
         file.write_all(&chunk).await?;
+        // Give slow transfers a recoverable on-disk prefix immediately. Batch
+        // subsequent small network frames until the buffer fills or we stop.
+        if total == 0 {
+            file.flush().await?;
+        }
         if let Some(h) = &mut hasher {
             h.update(&chunk);
         }
@@ -1834,7 +2142,9 @@ fn disposition_filename(headers: &HeaderMap) -> Option<String> {
                 extended = percent_encoding::percent_decode_str(encoded)
                     .decode_utf8()
                     .ok()
-                    .map(|value| value.into_owned());
+                    .map(|value| {
+                        repository::collapse_padding(value.into_owned(), encoded.contains("++++."))
+                    });
             }
         } else if key.trim().eq_ignore_ascii_case("filename") {
             let mut name = String::new();
@@ -1846,7 +2156,7 @@ fn disposition_filename(headers: &HeaderMap) -> Option<String> {
                     name.push(ch);
                 }
             }
-            plain = Some(name);
+            plain = Some(repository::collapse_padding(name, true));
         }
     }
     extended
@@ -1898,6 +2208,13 @@ pub(crate) async fn publish_download(
     }
 }
 
+fn staging_file(destination: &Path) -> std::io::Result<tempfile::NamedTempFile> {
+    tempfile::Builder::new()
+        .prefix(".ndm-next-publish-")
+        .suffix(".part")
+        .tempfile_in(destination)
+}
+
 async fn publish_staged(
     source: &Path,
     destination: &Path,
@@ -1912,16 +2229,12 @@ async fn publish_staged(
         cancel.clone(),
     );
     let staged = tokio::task::spawn_blocking(move || -> Result<tempfile::NamedTempFile> {
-        use std::io::{Read, Write};
         let mut input = std::fs::File::open(&from)?;
         let total = input.metadata()?.len();
         progress.0.saved.store(0, Ordering::Relaxed);
         progress.0.save_total.store(total, Ordering::Relaxed);
         progress.0.phase.store(3, Ordering::Release);
-        let mut staged = tempfile::Builder::new()
-            .prefix(".ndm-next-publish-")
-            .suffix(".part")
-            .tempfile_in(to)?;
+        let mut staged = staging_file(&to)?;
         let mut buffer = vec![0; 512 * 1024];
         loop {
             if cancel.is_cancelled() {
@@ -2040,15 +2353,25 @@ pub(crate) fn is_segment_filename(name: &str) -> bool {
 }
 
 async fn clear_parts(work_dir: &Path) -> Result<()> {
-    let mut entries = fs::read_dir(work_dir).await?;
-    while let Some(entry) = entries.next_entry().await? {
-        if entry.file_name().to_str().is_some_and(is_segment_filename) {
-            remove_if_present(entry.path()).await?;
+    // Keep cleanup to one blocking-pool handoff and only
+    // touch files owned by the HTTP transfer, including on failed resumes.
+    let work_dir = work_dir.to_owned();
+    tokio::task::spawn_blocking(move || {
+        crate::cache::validate_directory(&work_dir)?;
+        for entry in std::fs::read_dir(&work_dir)? {
+            let entry = entry?;
+            if entry.file_name().to_str().is_some_and(|name| {
+                matches!(name, "resume.bin" | "assembled.part") || is_segment_filename(name)
+            }) && let Err(error) = std::fs::remove_file(entry.path())
+                && error.kind() != std::io::ErrorKind::NotFound
+            {
+                return Err(error.into());
+            }
         }
-    }
-    remove_if_present(work_dir.join("resume.bin")).await?;
-    remove_if_present(work_dir.join("assembled.part")).await?;
-    Ok(())
+        Ok(())
+    })
+    .await
+    .map_err(std::io::Error::other)?
 }
 
 async fn remove_if_present(path: PathBuf) -> Result<()> {
@@ -2090,6 +2413,10 @@ mod publication_tests {
         assert_eq!(part_count(16 * mib, 4, Duration::ZERO), 8);
         assert_eq!(part_count(32 * mib, 4, Duration::ZERO), 16);
         assert_eq!(part_count(16 * mib, 4, Duration::from_millis(75)), 4);
+        assert_eq!(part_count(256 * mib, 16, Duration::ZERO), 64);
+        assert_eq!(part_count(512 * mib, 16, Duration::ZERO), 128);
+        assert_eq!(part_count(512 * mib, 16, Duration::from_millis(128)), 64);
+        assert_eq!(part_count(512 * mib, 1, Duration::ZERO), 1);
         assert_eq!(part_count(u64::MAX, 16, Duration::from_secs(60)), MAX_PARTS);
         for index in [0, 15, 16, MAX_PARTS - 1] {
             assert!(is_segment_filename(&format!("segment-{index}.part")));
@@ -2114,11 +2441,11 @@ mod publication_tests {
         let directory = tempfile::tempdir().unwrap();
         std::fs::write(directory.path().join("segment-0.part"), b"first ").unwrap();
         std::fs::write(directory.path().join("segment-1.part"), b"second").unwrap();
-        let assembled = directory.path().join("assembled.part");
+        let destination = tempfile::tempdir().unwrap();
         let progress = DownloadProgress::default();
-        assemble_segments(
+        let assembled = assemble_segments(
             directory.path(),
-            &assembled,
+            destination.path(),
             &ResumeManifest {
                 parts: 2,
                 total: 12,
@@ -2127,10 +2454,14 @@ mod publication_tests {
             },
             &CancellationToken::new(),
             &progress,
+            watch::channel(2).1,
         )
         .await
         .unwrap();
-        assert_eq!(std::fs::read(assembled).unwrap(), b"first second");
+        assert_eq!(assembled.parent(), Some(destination.path()));
+        assert_eq!(std::fs::read(&assembled).unwrap(), b"first second");
+        drop(assembled);
+        assert_eq!(std::fs::read_dir(destination.path()).unwrap().count(), 0);
         assert!(directory.path().join("segment-0.part").exists());
         let snapshot = progress.snapshot();
         assert_eq!(snapshot.merged, 12);
@@ -2196,37 +2527,33 @@ mod publication_tests {
         assert_eq!(std::fs::read_dir(destination.path()).unwrap().count(), 0);
     }
 
-    #[tokio::test]
-    async fn assembly_updates_progress_before_the_input_finishes() {
-        let (mut producer, mut reader) = tokio::io::duplex(64);
+    #[test]
+    fn assembly_updates_progress_before_the_input_finishes() {
+        struct Tail<'a>(&'a DownloadProgress, &'static [u8]);
+        impl Read for Tail<'_> {
+            fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+                if !self.1.is_empty() {
+                    let snapshot = self.0.snapshot();
+                    assert_eq!(snapshot.merged, 5);
+                    assert_eq!(snapshot.phase, ProgressPhase::Merging);
+                }
+                self.1.read(buffer)
+            }
+        }
         let progress = DownloadProgress::default();
         progress.begin_merge();
-        let observed = progress.clone();
-        let copy = tokio::spawn(async move {
-            let mut output = tokio::io::sink();
-            let mut buffer = [0; 16];
-            copy_segment(
-                &mut reader,
-                &mut output,
-                &mut buffer,
-                &CancellationToken::new(),
-                &observed,
-                None,
-            )
-            .await
-        });
-        producer.write_all(b"first").await.unwrap();
-        tokio::time::timeout(Duration::from_secs(1), async {
-            while progress.snapshot().merged != 5 {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("merge should report bytes before the stream closes");
-        assert_eq!(progress.snapshot().phase, ProgressPhase::Merging);
-        producer.write_all(b"second").await.unwrap();
-        producer.shutdown().await.unwrap();
-        copy.await.unwrap().unwrap();
+        let mut reader = b"first".as_slice().chain(Tail(&progress, b"second"));
+        let mut output = Vec::new();
+        copy_segment(
+            &mut reader,
+            &mut output,
+            &mut [0; 16],
+            &CancellationToken::new(),
+            &progress,
+            None,
+        )
+        .unwrap();
+        assert_eq!(output, b"firstsecond");
         assert_eq!(progress.snapshot().merged, 11);
     }
 
@@ -2239,7 +2566,7 @@ mod publication_tests {
         cancel.cancel();
         let result = assemble_segments(
             directory.path(),
-            &directory.path().join("assembled.part"),
+            directory.path(),
             &ResumeManifest {
                 parts: 1,
                 total: 14,
@@ -2248,10 +2575,12 @@ mod publication_tests {
             },
             &cancel,
             &DownloadProgress::default(),
+            watch::channel(1).1,
         )
         .await;
         assert!(matches!(result, Err(Error::Cancelled)));
         assert_eq!(std::fs::read(part).unwrap(), b"keep this part");
+        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
     }
 
     #[tokio::test]
@@ -2298,11 +2627,12 @@ mod publication_tests {
         let target_dir = tempfile::tempdir_in(other_volume).unwrap();
         let source = source_dir.path().join("finished.part");
         std::fs::write(&source, b"complete transfer").unwrap();
-        let result = publish_no_overwrite(&source, target_dir.path(), "finished.bin").await;
-        assert!(
-            result.is_err(),
-            "cross-volume publication must not copy directly to the target"
-        );
+        // The local primitive must fail across volumes. The higher-level
+        // publish_download then uses the staged export tested above.
+        let error = publish_local(&source, target_dir.path(), "finished.bin")
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::CrossesDevices);
         assert!(!target_dir.path().join("finished.bin").exists());
         assert_eq!(std::fs::read(source).unwrap(), b"complete transfer");
     }

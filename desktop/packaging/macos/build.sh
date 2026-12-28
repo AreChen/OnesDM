@@ -29,12 +29,12 @@ done
 scratch=$(mktemp -d "${TMPDIR:-/tmp}/ndm-macos-package.XXXXXXXX")
 trap 'rm -rf "$scratch"' EXIT
 cd "$workspace"
-cargo +1.100.0 fetch --locked
-metadata=$(cargo +1.100.0 metadata --locked --no-deps --format-version 1)
+cargo +1.101.0 fetch --locked
+metadata=$(cargo +1.101.0 metadata --locked --no-deps --format-version 1)
 version=$(printf '%s' "$metadata" | python3 -c 'import json,sys; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"] == "ndm-desktop"))')
 [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo 'Unsupported version' >&2; exit 1; }
 target_dir=$(printf '%s' "$metadata" | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')
-cargo +1.100.0 build --locked --release --workspace --target "$target"
+cargo +1.101.0 build --locked --release --workspace --target "$target"
 app="$scratch/image/OnesDM.app"
 macos="$app/Contents/MacOS"
 resources="$app/Contents/Resources"

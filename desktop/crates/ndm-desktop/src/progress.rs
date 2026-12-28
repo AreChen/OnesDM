@@ -470,7 +470,7 @@ impl ProgressWindow {
 
     fn open_folder(&mut self, cx: &mut Context<Self>) {
         self.open_path(
-            files::open_folder,
+            false,
             (
                 "无法打开下载文件夹。",
                 "Could not open the download folder.",
@@ -481,7 +481,7 @@ impl ProgressWindow {
 
     fn open_file(&mut self, cx: &mut Context<Self>) {
         self.open_path(
-            files::open_file,
+            true,
             (
                 "无法打开文件，请检查文件是否存在。",
                 "Could not open the file. Check that it still exists.",
@@ -492,26 +492,17 @@ impl ProgressWindow {
 
     fn open_path(
         &self,
-        open: fn(&Task) -> std::io::Result<()>,
+        file: bool,
         (chinese, english): (&'static str, &'static str),
         cx: &Context<Self>,
     ) {
         let task = self.task.clone();
-        files::open_after_click(
-            cx,
-            move || {
-                let task = task
-                    .as_ref()
-                    .ok_or_else(|| std::io::Error::other("task not found"))?;
-                open(task)
-            },
-            move |this, result, cx| {
-                if result.is_err() {
-                    this.notice = Some(this.text(chinese, english).into());
-                    cx.notify();
-                }
-            },
-        );
+        files::open_after_click(cx, files::open_task(task, file), move |this, result, cx| {
+            if result.is_err() {
+                this.notice = Some(this.text(chinese, english).into());
+                cx.notify();
+            }
+        });
     }
 }
 

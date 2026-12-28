@@ -1,10 +1,10 @@
 # OnesDM
 
-OnesDM 是 Rust 1.100.0 / GPUI 桌面下载器，支持 Windows、macOS 和 Linux；浏览器扩展通过 Native Messaging 连接桌面端。
+OnesDM 是 Rust 1.101.0 / GPUI 桌面下载器，支持 Windows、macOS 和 Linux；浏览器扩展通过 Native Messaging 连接桌面端。
 
 - 修改桌面或扩展 UI 前阅读 [DESIGN.md](DESIGN.md)。保持布局紧凑，支持与官网一致的九种界面语言和亮暗主题；界面视觉验收由用户进行，未经本次任务明确授权不要操作用户的桌面窗口。
 - 在仓库根目录运行扩展测试：`rtk proxy node --test tests/*.test.js`。
-- Rust 命令在 `desktop` 目录运行：`rtk proxy cargo +1.100.0 test --locked --workspace`；提交前运行 `rtk proxy cargo +1.100.0 clippy --locked --workspace --all-targets -- -D warnings` 和 `rtk proxy cargo +1.100.0 fmt -p ndm-core -p ndm-desktop -p ndm-host -- --check`。默认测试会跳过需要公共网络、媒体工具或子进程显式入口的用例，不能把它们记为通过。
+- Rust 命令在 `desktop` 目录运行：`rtk proxy cargo +1.101.0 test --locked --workspace`；提交前运行 `rtk proxy cargo +1.101.0 clippy --locked --workspace --all-targets -- -D warnings` 和 `rtk proxy cargo +1.101.0 fmt -p ndm-core -p ndm-desktop -p ndm-host -- --check`。默认测试会跳过需要公共网络、媒体工具或子进程显式入口的用例，不能把它们记为通过。
 - 每个外部命令使用 `rtk`，需要原始输出时使用 `rtk proxy`。Windows 行尾检查使用 `rtk proxy git -c core.safecrlf=false diff --check`，不要修改全局 Git 行尾设置。
 - 下载请求可能包含 Cookie、鉴权链接和代理凭据。排查时只输出必要的状态、计数和错误码，不输出 Cookie、鉴权链接或代理密码。真实用户数据库、缓存和安装目录不能当测试夹具。
 - 浏览器接管先由宿主持久化 prepare，确认后取消浏览器下载并 commit；用户已选择立即接管策略。未知长度不是拒绝接管的理由。协议行为变更需要保留 HTTP 分段／断点续传、HLS／DASH 合并和 FTP／SFTP 能力。

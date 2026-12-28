@@ -1,6 +1,38 @@
 use super::*;
 use gpui_kit::component::Disableable;
 
+pub(super) fn folder_button(
+    id: &'static str,
+    input: &Entity<InputState>,
+    language: Language,
+) -> Button {
+    let input = input.downgrade();
+    let label = language.text("选择文件夹", "Choose folder");
+    Button::new(id)
+        .icon(IconName::Folder)
+        .label(label)
+        .on_click(move |_, window, cx| {
+            let picker = cx.prompt_for_paths(PathPromptOptions {
+                files: false,
+                directories: true,
+                multiple: false,
+                prompt: Some(label.into()),
+            });
+            let input = input.clone();
+            window
+                .spawn(cx, async move |cx| {
+                    if let Ok(Ok(Some(paths))) = picker.await
+                        && let Some(path) = paths.into_iter().next()
+                    {
+                        let _ = input.update_in(cx, |input, window, cx| {
+                            input.set_value(path.to_string_lossy().into_owned(), window, cx)
+                        });
+                    }
+                })
+                .detach();
+        })
+}
+
 impl Desktop {
     pub(super) fn storage_settings(&self, cx: &mut Context<Self>) -> AnyElement {
         let muted = crate::motion::ThemeTone::current(cx).rgb(0x95a5c0, 0x71809a);
@@ -76,20 +108,18 @@ impl Desktop {
                             .child(Input::new(input).small().disabled(self.storage_busy)),
                     )
                     .child(
-                        Button::new(if cache {
-                            "cache-browse"
-                        } else {
-                            "downloads-browse"
-                        })
-                        .small()
-                        .icon(IconName::Folder)
-                        .label(self.text("选择", "Choose"))
-                        .disabled(self.storage_busy)
-                        .on_click(cx.listener(
-                            move |this, _, window, cx| {
-                                this.choose_storage_directory(cache, window, cx)
+                        folder_button(
+                            if cache {
+                                "cache-browse"
+                            } else {
+                                "downloads-browse"
                             },
-                        )),
+                            input,
+                            self.preferences.language,
+                        )
+                        .small()
+                        .label(self.text("选择", "Choose"))
+                        .disabled(self.storage_busy),
                     )
                     .child(
                         Button::new(if cache {
@@ -125,37 +155,6 @@ impl Desktop {
                     ),
             )
             .into_any_element()
-    }
-
-    fn choose_storage_directory(
-        &mut self,
-        cache: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let picker = cx.prompt_for_paths(PathPromptOptions {
-            files: false,
-            directories: true,
-            multiple: false,
-            prompt: Some(self.text("选择文件夹", "Choose folder").into()),
-        });
-        cx.spawn_in(window, async move |view, cx| {
-            if let Ok(Ok(Some(paths))) = picker.await
-                && let Some(path) = paths.into_iter().next()
-            {
-                let _ = view.update_in(cx, |this, window, cx| {
-                    let input = if cache {
-                        &this.cache_input
-                    } else {
-                        &this.storage_download_input
-                    };
-                    input.update(cx, |input, cx| {
-                        input.set_value(path.to_string_lossy().into_owned(), window, cx)
-                    });
-                });
-            }
-        })
-        .detach();
     }
 
     fn save_storage_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -306,5 +305,56 @@ impl Desktop {
             }
         })
         .detach();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{InputState, Language, folder_button};
+    use gpui_kit::{
+        Context, Entity, Modifiers, TestAppContext, Window, div, point, prelude::*, px,
+    };
+
+    struct FolderRow {
+        destination: Entity<InputState>,
+    }
+
+    impl Render for FolderRow {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().flex().child(folder_button(
+                "choose-download-folder",
+                &self.destination,
+                Language::Chinese,
+            ))
+        }
+    }
+
+    #[gpui_kit::test]
+    fn folder_prompt_preserves_manual_input_on_cancel_and_applies_one_directory(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let (row, cx) = cx.add_window_view(|window, cx| FolderRow {
+            destination: cx.new(|cx| InputState::new(window, cx).default_value("manual")),
+        });
+        let selected = std::env::temp_dir().join("下载 Files");
+        for choice in [None, Some(vec![selected.clone()])] {
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            cx.simulate_click(point(px(16.), px(16.)), Modifiers::default());
+            assert!(cx.did_prompt_for_paths());
+            let expected = if choice.is_none() {
+                "manual".to_owned()
+            } else {
+                selected.to_string_lossy().into_owned()
+            };
+            cx.simulate_path_prompt_response(|options| {
+                assert!(options.directories && !options.files && !options.multiple);
+                choice
+            });
+            cx.run_until_parked();
+            cx.update(|_, cx| {
+                assert_eq!(row.read(cx).destination.read(cx).value().as_ref(), expected);
+            });
+        }
     }
 }

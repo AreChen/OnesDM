@@ -288,6 +288,22 @@ impl Scheduler {
         })
     }
 
+    /// Poll the small worker sets once per UI tick, independent of history size.
+    pub fn active_progress(&self) -> HashMap<TaskId, ProgressSnapshot> {
+        let mut snapshots: HashMap<_, _> = self
+            .0
+            .active
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(&id, worker)| (id, worker.snapshot()))
+            .collect();
+        for (&id, share) in self.0.sharing.lock().unwrap().iter() {
+            snapshots.entry(id).or_insert_with(|| share.snapshot());
+        }
+        snapshots
+    }
+
     /// Remove a task only after its worker has stopped. Completed files are kept.
     pub fn delete(&self, id: TaskId, remove_partial: bool) -> Result<()> {
         self.delete_with(id, remove_partial, |_| Ok(()))
@@ -519,7 +535,7 @@ async fn dispatch(inner: Arc<Inner>) {
             .max_active_tasks
             .saturating_sub(inner.active.lock().unwrap().len());
         if capacity > 0 {
-            let queued = match inner.store.list_queued() {
+            let queued = match inner.store.task_ids_in_state(TaskState::Queued) {
                 Ok(tasks) => tasks,
                 Err(_) => {
                     tokio::select! { _ = inner.shutdown.cancelled() => return, _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => {} }
@@ -528,12 +544,12 @@ async fn dispatch(inner: Arc<Inner>) {
             };
             let mut started = 0;
             let mut engine_limits = HashMap::new();
-            for task in queued {
+            for id in queued {
                 if started >= capacity || inner.shutdown.is_cancelled() {
                     break;
                 }
                 let _maintenance = inner.maintenance.read().unwrap();
-                let Ok(Some(task)) = inner.store.get(task.id) else {
+                let Ok(Some(task)) = inner.store.get(id) else {
                     continue;
                 };
                 if task.state != TaskState::Queued {
@@ -664,7 +680,7 @@ impl ActivityMeter {
 async fn run_one(inner: Arc<Inner>, task: Task, active: Active, done: watch::Sender<bool>) {
     let _ = inner.events.send(SchedulerEvent::Started(task.id));
     let transfer = std::panic::AssertUnwindSafe(async {
-        {
+        let assigned = {
             let _maintenance = inner.maintenance.read().unwrap();
             let preferred = inner.options.read().unwrap().cache_directory.clone();
             let preferred = preferred.filter(|directory| {
@@ -676,9 +692,9 @@ async fn run_one(inner: Arc<Inner>, task: Task, active: Active, done: watch::Sen
             });
             inner
                 .store
-                .assign_workspace(task.id, preferred.as_deref())?;
-        }
-        execute_one(&inner, &task, &active).await
+                .assign_workspace(task.id, preferred.as_deref())?
+        };
+        execute_one(&inner, &assigned, &active).await
     })
     .catch_unwind();
     tokio::pin!(transfer);
@@ -925,7 +941,7 @@ async fn execute_one(inner: &Arc<Inner>, task: &Task, active: &Active) -> Result
             }
             crate::http::execute_http_with_title(
                 &inner.store,
-                task.id,
+                task,
                 &options,
                 active.cancel.clone(),
                 active.progress.clone(),

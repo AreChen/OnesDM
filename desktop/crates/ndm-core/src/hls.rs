@@ -253,7 +253,7 @@ impl KeyProvider for Keys {
             };
             // Recovery compares this version before reusing encrypted media. Never
             // persist the key itself in the checkpoint.
-            let version = format!("{:x}", Sha256::digest(&bytes));
+            let version = hex::encode(Sha256::digest(&bytes));
             match SecretKey::new(bytes) {
                 Ok(key) => {
                     KeyResolution::Available(AvailableKey::aes128(key).with_version(version))

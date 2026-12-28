@@ -2,6 +2,7 @@ use crate::{instance::Command, preferences::Language};
 use gpui_kit::{App, Window};
 #[cfg(windows)]
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use std::sync::Arc;
 use tokio::sync::mpsc::UnboundedSender;
 use tray_icon::{
     Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent,
@@ -63,7 +64,7 @@ impl Tray {
             .with_menu(Box::new(menu))
             .build()?;
         let menu_sender = sender.clone();
-        MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
+        MenuEvent::set_event_handler(Some(Arc::new(move |event: MenuEvent| {
             let command = match event.id.as_ref() {
                 "ndm-open" => Some(Command::Show),
                 "ndm-quit" => Some(Command::Quit),
@@ -72,7 +73,7 @@ impl Tray {
             if let Some(command) = command {
                 let _ = menu_sender.send(command);
             }
-        }));
+        })));
         TrayIconEvent::set_event_handler(Some(move |event| {
             if matches!(
                 event,

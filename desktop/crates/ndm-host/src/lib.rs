@@ -199,17 +199,20 @@ impl BrowserTask {
         } else {
             TaskOptions::Auto
         };
-        let suggested_filename = self.suggested_filename.filter(|name| {
-            // Chromium sometimes guesses the API route before the attachment headers arrive.
-            is_hls
-                || is_dash
-                || ndm_core::http_filename_hint(&url).is_none()
-                || !matches!(name.to_ascii_lowercase().as_str(), "repo" | "download")
-                || url
-                    .path_segments()
-                    .and_then(|mut segments| segments.next_back())
-                    != Some(name.as_str())
-        });
+        let suggested_filename = self
+            .suggested_filename
+            .filter(|name| {
+                // Chromium sometimes guesses the API route before the attachment headers arrive.
+                is_hls
+                    || is_dash
+                    || ndm_core::http_filename_hint(&url).is_none()
+                    || !matches!(name.to_ascii_lowercase().as_str(), "repo" | "download")
+                    || url
+                        .path_segments()
+                        .and_then(|mut segments| segments.next_back())
+                        != Some(name.as_str())
+            })
+            .map(|name| ndm_core::browser_filename(&url, name));
         Some((
             NewTask {
                 url: self.url,

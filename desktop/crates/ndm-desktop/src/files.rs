@@ -1,4 +1,6 @@
 use gpui_kit::Context;
+#[cfg(windows)]
+mod explorer;
 use ndm_core::{Task, TaskOptions, TaskState};
 use std::{
     io,
@@ -62,35 +64,48 @@ pub(crate) fn delete_output(task: &Task) -> io::Result<()> {
 
 pub(crate) fn open_after_click<T: 'static>(
     cx: &Context<T>,
-    open: impl FnOnce() -> io::Result<()> + 'static,
+    open: impl Future<Output = io::Result<()>> + 'static,
     on_result: impl FnOnce(&mut T, io::Result<()>, &mut Context<T>) + 'static,
 ) {
     cx.spawn(async move |view, cx| {
-        // The Windows Shell can dispatch messages while opening a path.
-        // Run it on the UI thread after the click's GPUI update has returned.
-        let result = open();
+        // Shell calls may dispatch messages. Release the click's GPUI borrow first.
+        let result = open.await;
         let _ = view.update(cx, |this, cx| on_result(this, result, cx));
     })
     .detach();
 }
 
-pub(crate) fn open_file(task: &Task) -> io::Result<()> {
-    let path = completed_output(task)?
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "download output is missing"))?;
-    open_path(&path)
-}
-
-pub(crate) fn open_folder(task: &Task) -> io::Result<()> {
-    if matches!(task.options, TaskOptions::Plugin(_))
-        && let Ok(Some(path)) = completed_output(task)
-        && path.is_dir()
-    {
-        return open_directory(&path);
+pub(crate) async fn open_task(task: Option<Task>, file: bool) -> io::Result<()> {
+    let task = task.ok_or_else(|| io::Error::other("task not found"))?;
+    if file {
+        let path = completed_output(&task)?
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "download output is missing"))?;
+        return open_path(&path);
     }
-    open_directory(&task.request.destination)
+    #[cfg(windows)]
+    return explorer::dispatch(move || reveal_target(&task)).await;
+    #[cfg(not(windows))]
+    {
+        if matches!(task.options, TaskOptions::Plugin(_))
+            && let Ok(Some(path)) = completed_output(&task)
+            && path.is_dir()
+        {
+            return open_directory(path).await;
+        }
+        open_directory(task.request.destination).await
+    }
 }
 
-pub(crate) fn open_directory(path: &Path) -> io::Result<()> {
+#[cfg(windows)]
+fn reveal_target(task: &Task) -> io::Result<(PathBuf, bool)> {
+    if let Ok(Some(path)) = completed_output(task) {
+        let select = path.is_file();
+        return Ok((path, select));
+    }
+    Ok((existing_directory(&task.request.destination)?, false))
+}
+
+fn existing_directory(path: &Path) -> io::Result<PathBuf> {
     let directory = std::path::absolute(path)?;
     if !directory.is_dir() {
         return Err(io::Error::new(
@@ -98,7 +113,14 @@ pub(crate) fn open_directory(path: &Path) -> io::Result<()> {
             "download folder does not exist",
         ));
     }
-    open_path(&directory)
+    Ok(directory)
+}
+
+pub(crate) async fn open_directory(path: PathBuf) -> io::Result<()> {
+    #[cfg(windows)]
+    return explorer::dispatch(move || Ok((existing_directory(&path)?, false))).await;
+    #[cfg(not(windows))]
+    open_path(&existing_directory(&path)?)
 }
 
 #[cfg(windows)]
@@ -240,6 +262,19 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
+    #[tokio::test]
+    #[ignore = "interactive Explorer test, requires an isolated fixture"]
+    async fn reveal_in_explorer_with_other_tab_active() {
+        let folder = PathBuf::from(std::env::var_os("NDM_TEST_REVEAL_FOLDER").unwrap());
+        let output = folder.join("OnesDM QA .mkv");
+        assert_eq!(std::fs::metadata(&output).unwrap().len(), 4);
+        let completed = task(&folder, output.clone(), TaskState::Completed);
+        open_task(Some(completed), false).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        explorer::assert_presented(&output);
+    }
+
     #[gpui_kit::test]
     fn opening_a_path_releases_the_app_borrow_before_dispatching(cx: &mut TestAppContext) {
         let view = cx.new(|_| None);
@@ -247,7 +282,7 @@ mod tests {
         view.update(cx, |result, cx| {
             open_after_click(
                 cx,
-                move || app.update(|_| Err(io::ErrorKind::NotFound.into())),
+                async move { app.update(|_| Err(io::ErrorKind::NotFound.into())) },
                 |result, opened, _| *result = opened.err().map(|error| error.kind()),
             );
             assert_eq!(*result, None);
@@ -258,6 +293,26 @@ mod tests {
             view.read_with(cx, |result, _| *result),
             Some(io::ErrorKind::NotFound)
         );
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn reveal_selects_the_published_name_and_falls_back_to_the_download_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("报告 (2).txt");
+        std::fs::write(&file, b"ok").unwrap();
+        let mut download = task(dir.path(), file.clone(), TaskState::Completed);
+        download.request.suggested_filename = Some("报告.txt".into());
+        assert_eq!(reveal_target(&download).unwrap(), (file.clone(), true));
+        download.state = TaskState::Running;
+        let fallback = (dir.path().to_owned(), false);
+        assert_eq!(reveal_target(&download).unwrap(), fallback);
+        download.state = TaskState::Completed;
+        std::fs::remove_file(file).unwrap();
+        assert_eq!(reveal_target(&download).unwrap(), fallback);
+        let outside = tempfile::NamedTempFile::new().unwrap();
+        download.output_path = Some(outside.path().to_owned());
+        assert_eq!(reveal_target(&download).unwrap(), fallback);
     }
 
     #[test]

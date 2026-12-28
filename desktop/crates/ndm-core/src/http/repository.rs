@@ -36,6 +36,40 @@ fn basename(path: &str) -> Option<String> {
     (!matches!(name, "" | "." | "..") && name.len() <= 255).then(|| super::safe_filename(name))
 }
 
+// Some file hosts use form-encoded padding even in a path or attachment
+// header. Only collapse long runs just before an extension. Never apply
+// form decoding to a URL path, or to an explicit name chosen by the user.
+pub(super) fn collapse_padding(mut name: String, raw_pluses: bool) -> String {
+    if let Some((stem, ext)) = name.rsplit_once('.')
+        && !ext.is_empty()
+        && ext.len() <= 16
+        && ext.bytes().all(|c| c.is_ascii_alphanumeric())
+    {
+        let trimmed = if raw_pluses && stem.ends_with("++++") {
+            stem.trim_end_matches('+')
+        } else if stem.ends_with("    ") {
+            stem.trim_end_matches(' ')
+        } else {
+            return name;
+        };
+        if !trimmed.trim().is_empty() {
+            name.replace_range(trimmed.len()..stem.len(), " ");
+        }
+    }
+    name
+}
+
+/// Clean a browser-proposed basename, preserving explicit %2B in the URL.
+pub fn browser_filename(url: &Url, name: String) -> String {
+    if !matches!(url.scheme(), "http" | "https")
+        || (!name.contains("++++.") && !name.contains("    ."))
+        || http_filename_hint(url).as_ref() == Some(&name)
+    {
+        return name;
+    }
+    collapse_padding(name, true)
+}
+
 pub(super) fn query_filename(url: &Url) -> Option<String> {
     url.query_pairs().find_map(|(key, value)| {
         ["filepath", "filename", "file_name"]
@@ -43,6 +77,7 @@ pub(super) fn query_filename(url: &Url) -> Option<String> {
             .any(|known| key.eq_ignore_ascii_case(known))
             .then(|| basename(&value))
             .flatten()
+            .map(|name| collapse_padding(name, false))
     })
 }
 
@@ -65,6 +100,7 @@ fn path_filename(url: &Url) -> Option<String> {
             .decode_utf8()
             .ok()?,
     )?;
+    let name = collapse_padding(name, segment.contains("++++."));
     if hf_resolve(url) {
         return Some(name);
     }

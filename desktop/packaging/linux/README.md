@@ -44,9 +44,9 @@ sudo apt-get install build-essential cmake pkg-config libssl-dev libfontconfig1-
   libfreetype-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
   libx11-xcb-dev libxcb1-dev libxcb-render0-dev libxcb-shape0-dev \
   libxcb-xfixes0-dev libxcb-xkb-dev xvfb xauth
-rustup toolchain install 1.100.0 --profile minimal --component rustfmt,clippy
-rustup target add --toolchain 1.100.0 x86_64-unknown-linux-gnu
-cargo +1.100.0 install cargo-about --version 0.9.3 --features cli --locked
+rustup toolchain install 1.101.0 --profile minimal --component rustfmt,clippy
+rustup target add --toolchain 1.101.0 x86_64-unknown-linux-gnu
+cargo +1.101.0 install cargo-about --version 0.9.3 --features cli --locked
 ```
 
 Run the workspace suite with an isolated XDG profile. Keep the scratch
@@ -58,8 +58,8 @@ export XDG_CONFIG_HOME="$ndm_profile/config" XDG_DATA_HOME="$ndm_profile/data"
 export XDG_CACHE_HOME="$ndm_profile/cache" XDG_RUNTIME_DIR="$ndm_profile/runtime"
 install -d -m 700 "$XDG_RUNTIME_DIR"
 cd desktop
-xvfb-run -a cargo +1.100.0 test --locked --workspace
-cargo +1.100.0 clippy --locked --workspace --all-targets -- -D warnings
+xvfb-run -a cargo +1.101.0 test --locked --workspace
+cargo +1.101.0 clippy --locked --workspace --all-targets -- -D warnings
 bash packaging/linux/build.sh
 ```
 

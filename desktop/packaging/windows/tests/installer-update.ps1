@@ -23,7 +23,7 @@ $nativeHostRoots = @(
 $uninstallKey = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\NDM-Installer-Test-' + [guid]::NewGuid().ToString('N')
 New-Item -ItemType Directory -Path $bin,"$media\bin","$media\source",$data -Force | Out-Null
 Copy-Item -LiteralPath $HostExecutable -Destination "$bin\ndm-host.exe"
-& rtk proxy rustc +1.100.0 "$PSScriptRoot\installer-desktop.rs" -o "$bin\ndm-desktop.exe"
+& rtk proxy rustc +1.101.0 "$PSScriptRoot\installer-desktop.rs" -o "$bin\ndm-desktop.exe"
 if ($LASTEXITCODE -ne 0) { throw 'Fixture compilation failed' }
 Set-Content -LiteralPath "$media\bin\avcodec-63.dll" -Value 'fixture'
 Copy-Item -LiteralPath "$bin\ndm-desktop.exe" -Destination "$media\bin\ffmpeg.exe"

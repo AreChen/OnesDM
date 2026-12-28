@@ -1,64 +1,3 @@
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn sftp_password_is_kept_out_of_the_url_and_private_key_is_supported() {
-        let mut url = reqwest::Url::parse("sftp://example.test/file").unwrap();
-        let fields = AuthFields {
-            username: "alice".into(),
-            password: "secret".into(),
-            ..Default::default()
-        };
-        let options = apply(&mut url, &fields, ndm_core::FtpSecurity::Auto).unwrap();
-        assert_eq!(url.username(), "alice");
-        assert_eq!(url.password(), None);
-        assert!(!url.as_str().contains("secret"));
-        assert!(matches!(
-            options,
-            ndm_core::TaskOptions::Sftp(ndm_core::SftpOptions {
-                auth: Some(ndm_core::SftpAuth::Password(_)),
-                ..
-            })
-        ));
-
-        let fields = AuthFields {
-            username: "alice".into(),
-            key_path: "C:/keys/id_ed25519".into(),
-            passphrase: "key-pass".into(),
-            ..Default::default()
-        };
-        let options = apply(&mut url, &fields, ndm_core::FtpSecurity::Auto).unwrap();
-        assert!(matches!(
-            options,
-            ndm_core::TaskOptions::Sftp(ndm_core::SftpOptions {
-                auth: Some(ndm_core::SftpAuth::PrivateKey { .. }),
-                ..
-            })
-        ));
-    }
-
-    #[test]
-    fn ftps_implicit_mode_is_explicit_and_invalid_combinations_are_rejected() {
-        let mut url = reqwest::Url::parse("ftps://example.test/file").unwrap();
-        let fields = AuthFields {
-            username: "alice".into(),
-            password: "secret".into(),
-            ..Default::default()
-        };
-        let options = apply(&mut url, &fields, ndm_core::FtpSecurity::ImplicitTls).unwrap();
-        assert!(matches!(
-            options,
-            ndm_core::TaskOptions::Ftp(ndm_core::FtpOptions {
-                security: ndm_core::FtpSecurity::ImplicitTls,
-                ..
-            })
-        ));
-        assert_eq!(url.password(), Some("secret"));
-        let mut url = reqwest::Url::parse("https://example.test/file").unwrap();
-        assert!(apply(&mut url, &fields, ndm_core::FtpSecurity::Auto).is_err());
-    }
-}
 use ndm_core::{FtpOptions, FtpSecurity, SftpAuth, SftpOptions, TaskOptions};
 
 #[derive(Default)]
@@ -127,5 +66,67 @@ pub fn apply(
             security,
             ..Default::default()
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sftp_password_is_kept_out_of_the_url_and_private_key_is_supported() {
+        let mut url = reqwest::Url::parse("sftp://example.test/file").unwrap();
+        let fields = AuthFields {
+            username: "alice".into(),
+            password: "secret".into(),
+            ..Default::default()
+        };
+        let options = apply(&mut url, &fields, ndm_core::FtpSecurity::Auto).unwrap();
+        assert_eq!(url.username(), "alice");
+        assert_eq!(url.password(), None);
+        assert!(!url.as_str().contains("secret"));
+        assert!(matches!(
+            options,
+            ndm_core::TaskOptions::Sftp(ndm_core::SftpOptions {
+                auth: Some(ndm_core::SftpAuth::Password(_)),
+                ..
+            })
+        ));
+
+        let fields = AuthFields {
+            username: "alice".into(),
+            key_path: "C:/keys/id_ed25519".into(),
+            passphrase: "key-pass".into(),
+            ..Default::default()
+        };
+        let options = apply(&mut url, &fields, ndm_core::FtpSecurity::Auto).unwrap();
+        assert!(matches!(
+            options,
+            ndm_core::TaskOptions::Sftp(ndm_core::SftpOptions {
+                auth: Some(ndm_core::SftpAuth::PrivateKey { .. }),
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn ftps_implicit_mode_is_explicit_and_invalid_combinations_are_rejected() {
+        let mut url = reqwest::Url::parse("ftps://example.test/file").unwrap();
+        let fields = AuthFields {
+            username: "alice".into(),
+            password: "secret".into(),
+            ..Default::default()
+        };
+        let options = apply(&mut url, &fields, ndm_core::FtpSecurity::ImplicitTls).unwrap();
+        assert!(matches!(
+            options,
+            ndm_core::TaskOptions::Ftp(ndm_core::FtpOptions {
+                security: ndm_core::FtpSecurity::ImplicitTls,
+                ..
+            })
+        ));
+        assert_eq!(url.password(), Some("secret"));
+        let mut url = reqwest::Url::parse("https://example.test/file").unwrap();
+        assert!(apply(&mut url, &fields, ndm_core::FtpSecurity::Auto).is_err());
     }
 }

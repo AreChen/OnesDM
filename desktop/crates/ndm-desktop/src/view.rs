@@ -17,8 +17,8 @@ use gpui_kit::{
 };
 use ndm_core::{
     DashCatalog, DashOptions, FtpSecurity, HlsCatalog, HlsOptions, NewTask, ProxyMode,
-    ProxyOptions, Scheduler, SchedulerEvent, SpeedMeter, Store, Task, TaskId, TaskOptions,
-    TaskState, inspect_dash_with_options, inspect_hls_with_options,
+    ProxyOptions, Scheduler, SchedulerEvent, SpeedMeter, Store, Task, TaskHistory, TaskId,
+    TaskOptions, TaskState, inspect_dash_with_options, inspect_hls_with_options,
 };
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -138,7 +138,7 @@ pub(crate) struct Desktop {
     startup_enabled: bool,
     section: Section,
     in_tray: bool,
-    tasks: Vec<Task>,
+    tasks: TaskHistory,
     seen_tasks: HashSet<TaskId>,
     progress_windows: HashMap<TaskId, (AnyWindowHandle, WeakEntity<ProgressWindow>)>,
     retained_progress: HashMap<TaskId, ndm_core::ProgressSnapshot>,
@@ -394,7 +394,8 @@ impl Desktop {
             .detach();
         }
         let mut events = scheduler.subscribe();
-        let tasks = store.list().unwrap_or_default();
+        let mut tasks = TaskHistory::default();
+        let _ = tasks.refresh(&store);
         let seen_tasks = tasks
             .iter()
             .filter(|task| {
@@ -657,7 +658,7 @@ impl Desktop {
         if self.theme_transition.take().is_some() {
             crate::apply_theme(&self.preferences, cx);
         }
-        self.tasks = Vec::new();
+        self.tasks = TaskHistory::default();
         self.task_index = TaskIndex::default();
         self.matching_tasks = Vec::new();
         self.retained_progress = HashMap::new();
@@ -679,8 +680,7 @@ impl Desktop {
         if self.in_tray {
             return;
         }
-        if let Ok(tasks) = self.store.list() {
-            self.tasks = tasks;
+        if self.tasks.refresh(&self.store).is_ok() {
             self.task_index.update(&self.tasks);
             self.refilter();
             let task_ids: HashSet<_> = self
@@ -735,6 +735,9 @@ impl Desktop {
             self.sort_order,
             &totals,
         );
+        if self.selected_tasks.is_empty() && self.selection_anchor.is_none() {
+            return;
+        }
         let visible: HashSet<_> = self
             .visible_task_indices()
             .into_iter()
@@ -744,6 +747,8 @@ impl Desktop {
         self.selection_anchor = self.selection_anchor.filter(|id| visible.contains(id));
     }
     fn discover_new_tasks(&mut self, cx: &mut Context<Self>) {
+        // Open explicit browser requests before refreshing the history.
+        self.apply_progress_window_requests(cx);
         let ids = if self.in_tray {
             self.store.download_ids().unwrap_or_default()
         } else {
@@ -754,7 +759,6 @@ impl Desktop {
                 .map(|task| task.id)
                 .collect()
         };
-        self.apply_progress_window_requests(cx);
         for id in ids {
             self.discover_progress_window(id, cx);
         }
@@ -852,30 +856,26 @@ impl Desktop {
                         if refresh_tick == 0 {
                             this.reload();
                         }
-                        let mut any = false;
-                        for task in &this.tasks {
-                            if let Some(progress) = this.scheduler.progress(task.id) {
-                                any = true;
-                                let (phase, meter) = this
-                                    .sample
-                                    .entry(task.id)
-                                    .or_insert_with(|| (progress.phase, SpeedMeter::default()));
-                                if *phase != progress.phase {
-                                    *phase = progress.phase;
-                                    meter.reset();
-                                }
-                                let bytes = match progress.phase {
-                                    ndm_core::ProgressPhase::Downloading => progress.transferred,
-                                    ndm_core::ProgressPhase::Merging => progress.merged,
-                                    ndm_core::ProgressPhase::Saving => progress.saved,
-                                    ndm_core::ProgressPhase::Finalizing => 0,
-                                };
-                                this.speed
-                                    .insert(task.id, meter.sample(Instant::now(), bytes));
-                            } else {
-                                this.sample.remove(&task.id);
-                                this.speed.remove(&task.id);
+                        let snapshots = this.scheduler.active_progress();
+                        let any = !snapshots.is_empty();
+                        this.sample.retain(|id, _| snapshots.contains_key(id));
+                        this.speed.retain(|id, _| snapshots.contains_key(id));
+                        for (id, progress) in snapshots {
+                            let (phase, meter) = this
+                                .sample
+                                .entry(id)
+                                .or_insert_with(|| (progress.phase, SpeedMeter::default()));
+                            if *phase != progress.phase {
+                                *phase = progress.phase;
+                                meter.reset();
                             }
+                            let bytes = match progress.phase {
+                                ndm_core::ProgressPhase::Downloading => progress.transferred,
+                                ndm_core::ProgressPhase::Merging => progress.merged,
+                                ndm_core::ProgressPhase::Saving => progress.saved,
+                                ndm_core::ProgressPhase::Finalizing => 0,
+                            };
+                            this.speed.insert(id, meter.sample(Instant::now(), bytes));
                         }
                         this.tracking = any;
                         cx.notify();
@@ -1478,16 +1478,7 @@ impl Desktop {
         let task = self.tasks.iter().find(|task| task.id == id).cloned();
         crate::files::open_after_click(
             cx,
-            move || {
-                let task = task
-                    .as_ref()
-                    .ok_or_else(|| std::io::Error::other("task not found"))?;
-                if file {
-                    crate::files::open_file(task)
-                } else {
-                    crate::files::open_folder(task)
-                }
-            },
+            crate::files::open_task(task, file),
             move |this, result, cx| {
                 if result.is_err() {
                     let message = if file {
@@ -2150,13 +2141,18 @@ impl Render for Desktop {
                                 .text_color(rgb(muted))
                                 .child(self.text("保存至", "Save to"))
                                 .child(
-                                    div().flex_1().child(
+                                    div().flex_1().min_w_0().child(
                                         Input::new(&self.directory_input)
                                             .id("destination")
                                             .aria_label(self.text("保存位置", "Destination"))
                                             .w_full(),
                                     ),
-                                ),
+                                )
+                                .child(storage::folder_button(
+                                    "choose-download-folder",
+                                    &self.directory_input,
+                                    self.preferences.language,
+                                )),
                         )
                         .child(self.route_picker(false, dark, cx))
                         .child(self.engine_draft_panel(cx)),

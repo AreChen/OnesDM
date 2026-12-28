@@ -395,7 +395,7 @@ struct Receipt {
 }
 
 fn digest(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
+    hex::encode(Sha256::digest(bytes))
 }
 
 async fn regular_file(path: &Path) -> Result<bool> {
@@ -643,7 +643,7 @@ async fn download_with_progress(
         options.representation_index,
         &options.audio_indices,
     ))?);
-    let plan = format!("{:x}", plan.finalize());
+    let plan = hex::encode(plan.finalize());
     let source_digest = digest(request.url.as_bytes());
     let checkpoint_path = directory.join("dash-checkpoint.json");
     let mut checkpoint = if regular_file(&checkpoint_path).await? {

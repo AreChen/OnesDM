@@ -153,6 +153,13 @@ impl Desktop {
             TaskState::Running => match progress.as_ref().map(|p| p.phase) {
                 Some(ndm_core::ProgressPhase::Saving) => self.text("保存中", "Saving"),
                 Some(ndm_core::ProgressPhase::Merging) => self.text("合并中", "Merging"),
+                Some(ndm_core::ProgressPhase::Finalizing)
+                    if progress
+                        .as_ref()
+                        .is_some_and(|p| p.http.is_some() && p.finalization_total_ms.is_none()) =>
+                {
+                    self.text("保存中", "Saving")
+                }
                 Some(ndm_core::ProgressPhase::Finalizing) => self.text("封装中", "Finalizing"),
                 _ => self.text("下载中", "Downloading"),
             },

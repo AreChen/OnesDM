@@ -18,6 +18,29 @@ fn request(id: TaskId) -> Value {
 }
 
 #[test]
+fn browser_padding_is_normalized_without_rewriting_the_download_address() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open(&dir.path().join("tasks.db")).unwrap());
+    let host = Host::new(store.clone(), dir.path().join("downloads"));
+    for (source, suggestion, expected) in [
+        ("get", "E388.180204++++++++++.mkv", "E388.180204 .mkv"),
+        ("get", "C++.zip", "C++.zip"),
+        ("get", "a+b.txt", "a+b.txt"),
+        ("a%2B%2B%2B%2B.txt", "a++++.txt", "a++++.txt"),
+    ] {
+        let id = TaskId::new_v4();
+        let mut msg = request(id);
+        let url = format!("https://example.test/{source}");
+        msg["task"]["url"] = url.clone().into();
+        msg["task"]["suggested_filename"] = suggestion.into();
+        assert_eq!(host.handle(msg)["ok"], true);
+        let task = store.get(id).unwrap().unwrap();
+        assert_eq!(task.request.url, url);
+        assert_eq!(task.request.suggested_filename.as_deref(), Some(expected));
+    }
+}
+
+#[test]
 fn browser_route_placeholders_allow_a_model_filename_and_keep_custom_names() {
     let dir = tempfile::tempdir().unwrap();
     let store = Arc::new(Store::open(&dir.path().join("tasks.db")).unwrap());

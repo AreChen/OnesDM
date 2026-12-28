@@ -68,9 +68,9 @@ async fn resume_server(content: Vec<u8>, hash: bool, accept_rest: bool) -> Resum
                             use sha2::{Digest, Sha256};
                             let bytes = content.read().unwrap();
                             format!(
-                                "213 SHA-256 0-{} {:x} /file.bin\r\n",
+                                "213 SHA-256 0-{} {} /file.bin\r\n",
                                 bytes.len() - 1,
-                                Sha256::digest(&*bytes)
+                                hex::encode(Sha256::digest(&*bytes))
                             )
                         }
                         "SIZE" => format!("213 {}\r\n", content.read().unwrap().len()),
@@ -604,7 +604,10 @@ async fn ftps_server(implicit: bool, content: Vec<u8>) -> (String, Vec<u8>) {
     let identity = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
     let cert = identity.cert.der().clone();
     let key = PrivatePkcs8KeyDer::from(identity.signing_key.serialize_der());
-    let config = ServerConfig::builder()
+    let provider = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider();
+    let config = ServerConfig::builder_with_provider(Arc::new(provider))
+        .with_safe_default_protocol_versions()
+        .unwrap()
         .with_no_client_auth()
         .with_single_cert(vec![cert.clone()], key.into())
         .unwrap();

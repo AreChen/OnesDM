@@ -297,6 +297,153 @@ fn replacing_auto_detected_links_preserves_download_kind() {
 }
 
 #[test]
+fn history_refresh_keeps_unchanged_tasks_and_applies_external_changes_together() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("tasks.db");
+    let store = Store::open(&path).unwrap();
+    let host = Store::open(&path).unwrap();
+    let first = TaskId::new_v4();
+    let second = TaskId::new_v4();
+    let third = TaskId::new_v4();
+    let mut history = ndm_core::TaskHistory::default();
+    host.prepare(first, &new_task(dir.path())).unwrap();
+    host.prepare(second, &new_task(dir.path())).unwrap();
+    host.commit(second).unwrap();
+    history.refresh(&store).unwrap();
+    let old_url = history[0].request.url.as_ptr();
+    let workspace = dir.path().join("cache");
+    let assigned = host.assign_workspace(second, Some(&workspace)).unwrap();
+    host.prepare(third, &new_task(dir.path())).unwrap();
+    host.commit(third).unwrap();
+    history.refresh(&store).unwrap();
+    assert_eq!(history[0].request.url.as_ptr(), old_url);
+    assert_eq!(history[1].cache_directory, assigned.cache_directory);
+    assert_eq!(history[2].id, third);
+    assert_eq!(
+        store.task_ids_in_state(TaskState::Prepared).unwrap(),
+        [first]
+    );
+    assert_eq!(
+        store.task_ids_in_state(TaskState::Queued).unwrap(),
+        [second, third]
+    );
+
+    host.start(second).unwrap();
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    let tx = conn.unchecked_transaction().unwrap();
+    tx.execute(
+        "UPDATE tasks SET policy = x'ff' WHERE id = ?1",
+        [third.to_string()],
+    )
+    .unwrap();
+    tx.commit().unwrap();
+    assert!(history.refresh(&store).is_err());
+    assert_eq!(history[1].state, TaskState::Queued);
+    conn.execute(
+        "UPDATE tasks SET policy = NULL WHERE id = ?1",
+        [third.to_string()],
+    )
+    .unwrap();
+    host.abort(first).unwrap();
+    history.refresh(&store).unwrap();
+    assert_eq!(history.len(), 2);
+    assert_eq!(history[0].id, second);
+    assert_eq!(history[0].state, TaskState::Running);
+    assert_eq!(history[1].id, third);
+}
+
+#[test]
+#[ignore = "local history timing comparison, use --release"]
+fn large_history_refresh_after_browser_commit() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("tasks.db");
+    let store = Store::open(&path).unwrap();
+    let host = Store::open(&path).unwrap();
+    let tasks = (0..1000)
+        .map(|n| {
+            let mut request = new_task(dir.path());
+            request.suggested_filename = Some(format!("item-{n}.zip"));
+            (
+                TaskId::new_v4(),
+                request,
+                TaskOptions::Auto,
+                Default::default(),
+            )
+        })
+        .collect::<Vec<_>>();
+    store.enqueue(&tasks).unwrap();
+    let mut history = ndm_core::TaskHistory::default();
+    history.refresh(&store).unwrap();
+    let mut full = Vec::new();
+    let mut incremental = Vec::new();
+    for round in 0..12 {
+        let id = TaskId::new_v4();
+        host.prepare(id, &new_task(dir.path())).unwrap();
+        host.commit_with_progress_window(id).unwrap();
+        for reload in [round % 2 == 0, round % 2 != 0] {
+            let started = std::time::Instant::now();
+            if reload {
+                let tasks = store.list().unwrap();
+                full.push(started.elapsed());
+                assert_eq!(tasks.last().unwrap().id, id);
+            } else {
+                history.refresh(&store).unwrap();
+                incremental.push(started.elapsed());
+                assert_eq!(history.last().unwrap().id, id);
+            }
+        }
+    }
+    for (label, samples) in [("full", full), ("incremental", incremental)] {
+        let mut samples = samples[1..].to_vec();
+        samples.sort_unstable();
+        println!(
+            "{label} median {:.3} ms",
+            samples[samples.len() / 2].as_secs_f64() * 1000.
+        );
+    }
+}
+
+#[test]
+fn browser_commit_and_window_request_survive_abrupt_host_exit() {
+    let directory = TempDir::new().unwrap();
+    let id = TaskId::new_v4();
+    let result = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "commit_then_exit_fixture", "--ignored"])
+        .env("NDM_TEST_COMMIT_DIR", directory.path())
+        .env("NDM_TEST_COMMIT_ID", id.to_string())
+        .status()
+        .unwrap();
+    assert_eq!(result.code(), Some(42));
+    let database = directory.path().join("tasks.db");
+    let desktop = Store::open(&database).unwrap();
+    assert_eq!(desktop.get(id).unwrap().unwrap().state, TaskState::Queued);
+    assert_eq!(desktop.progress_window_requests().unwrap(), [(id, true)]);
+    let host = Store::open(&database).unwrap();
+    host.commit_with_progress_window(id).unwrap();
+    assert_eq!(desktop.list().unwrap().len(), 1);
+    desktop.start(id).unwrap();
+    assert_eq!(host.get(id).unwrap().unwrap().state, TaskState::Running);
+}
+
+#[test]
+#[ignore = "subprocess fixture for abrupt host shutdown"]
+fn commit_then_exit_fixture() {
+    let Some(directory) = std::env::var_os("NDM_TEST_COMMIT_DIR") else {
+        return;
+    };
+    let root = Path::new(&directory);
+    let id = std::env::var("NDM_TEST_COMMIT_ID")
+        .unwrap()
+        .parse()
+        .unwrap();
+    let store = Store::open(&root.join("tasks.db")).unwrap();
+    store.prepare(id, &new_task(root)).unwrap();
+    store.commit_with_progress_window(id).unwrap();
+    // Deliberately bypass Rust destructors and the last connection's close.
+    std::process::exit(42);
+}
+
+#[test]
 fn prepare_and_commit_are_durable_and_idempotent() {
     let dir = TempDir::new().unwrap();
     let database = dir.path().join("tasks.db");

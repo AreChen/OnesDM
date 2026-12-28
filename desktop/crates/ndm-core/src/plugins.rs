@@ -665,7 +665,7 @@ impl PluginRegistry {
         report(PackageProgress::Verifying);
         file.sync_all().await?;
         drop(file);
-        if !format!("{:x}", digest.finalize()).eq_ignore_ascii_case(&artifact.sha256) {
+        if !hex::encode(digest.finalize()).eq_ignore_ascii_case(&artifact.sha256) {
             return Err(invalid("plugin package checksum mismatch"));
         }
         let registry = self.clone();

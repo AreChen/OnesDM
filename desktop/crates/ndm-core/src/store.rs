@@ -1,5 +1,7 @@
 use std::{
+    ops::{Deref, DerefMut},
     path::{Path, PathBuf},
+    sync::{Mutex, MutexGuard},
     time::Duration,
 };
 
@@ -10,10 +12,39 @@ use crate::{
     Task, TaskId, TaskOptions, TaskPolicy, TaskState, secrets,
 };
 
+mod history;
+pub use history::TaskHistory;
 pub(crate) mod settings;
 
 pub struct Store {
     path: PathBuf,
+    // Keep WAL open between short operations (prepare, commit, start, progress).
+    // A busy connection is never waited on by another caller or a nested read.
+    primary: Mutex<Connection>,
+}
+
+enum StoreConnection<'a> {
+    Primary(MutexGuard<'a, Connection>),
+    Concurrent(Connection),
+}
+
+impl Deref for StoreConnection<'_> {
+    type Target = Connection;
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Primary(conn) => conn,
+            Self::Concurrent(conn) => conn,
+        }
+    }
+}
+
+impl DerefMut for StoreConnection<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        match self {
+            Self::Primary(conn) => conn,
+            Self::Concurrent(conn) => conn,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -149,10 +180,7 @@ impl Store {
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent)?;
         }
-        let store = Self {
-            path: path.to_owned(),
-        };
-        let mut conn = store.connection()?;
+        let mut conn = Self::open_connection(path)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let version: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
@@ -224,16 +252,36 @@ impl Store {
             }
         }
         tx.execute("CREATE INDEX IF NOT EXISTS pending_progress_windows ON tasks(id) WHERE window_request IS NOT NULL", [])?;
-        tx.pragma_update(None, "user_version", 4)?;
+        tx.execute(
+            "CREATE INDEX IF NOT EXISTS tasks_by_state ON tasks(state)",
+            [],
+        )?;
+        if version != 4 {
+            tx.pragma_update(None, "user_version", 4)?;
+        }
         tx.commit()?;
-        Ok(store)
+        Ok(Self {
+            path: path.to_owned(),
+            primary: Mutex::new(conn),
+        })
     }
 
-    fn connection(&self) -> Result<Connection> {
-        let conn = Connection::open(&self.path)?;
+    fn open_connection(path: &Path) -> Result<Connection> {
+        let conn = Connection::open(path)?;
         conn.busy_timeout(Duration::from_secs(5))?;
         conn.pragma_update(None, "synchronous", "FULL")?;
         Ok(conn)
+    }
+
+    fn connection(&self) -> Result<StoreConnection<'_>> {
+        if let Ok(conn) = self.primary.try_lock()
+            && conn.is_autocommit()
+        {
+            return Ok(StoreConnection::Primary(conn));
+        }
+        Ok(StoreConnection::Concurrent(Self::open_connection(
+            &self.path,
+        )?))
     }
 
     pub fn prepare(&self, id: TaskId, request: &NewTask) -> Result<Task> {
@@ -377,7 +425,7 @@ impl Store {
     }
 
     pub fn download_limits(&self) -> Result<Option<DownloadLimits>> {
-        read_limits(&self.connection()?)
+        read_limits(&*self.connection()?)
     }
 
     pub fn change_download_limits(
@@ -520,7 +568,7 @@ impl Store {
     }
 
     pub fn get(&self, id: TaskId) -> Result<Option<Task>> {
-        read_task(&self.connection()?, id)
+        read_task(&*self.connection()?, id)
     }
 
     pub fn list(&self) -> Result<Vec<Task>> {
@@ -562,14 +610,32 @@ impl Store {
 
     /// IDs visible after handoff, without loading request data or building a UI index.
     pub fn download_ids(&self) -> Result<Vec<TaskId>> {
+        self.read_ids(
+            "SELECT id FROM tasks WHERE state != 'prepared' ORDER BY rowid",
+            [],
+        )
+    }
+
+    /// Startup and dispatch only need IDs. Defer reading protected fields until
+    /// an individual task is actually eligible for a worker.
+    pub fn task_ids_in_state(&self, state: TaskState) -> Result<Vec<TaskId>> {
+        self.read_ids(
+            "SELECT id FROM tasks WHERE state = ?1 ORDER BY rowid",
+            [state.as_str()],
+        )
+    }
+
+    fn read_ids(&self, sql: &str, params: impl rusqlite::Params) -> Result<Vec<TaskId>> {
         let conn = self.connection()?;
-        let mut statement =
-            conn.prepare("SELECT id FROM tasks WHERE state != 'prepared' ORDER BY rowid")?;
-        let mut rows = statement.query([])?;
+        let mut statement = conn.prepare(sql)?;
+        let mut rows = statement.query(params)?;
         let mut ids = Vec::new();
         while let Some(row) = rows.next()? {
-            let id: String = row.get(0)?;
-            ids.push(TaskId::parse_str(&id).map_err(|_| Error::InvalidStoredState)?);
+            let id = row
+                .get_ref(0)?
+                .as_str()
+                .map_err(|_| Error::InvalidStoredState)?;
+            ids.push(TaskId::parse_str(id).map_err(|_| Error::InvalidStoredState)?);
         }
         Ok(ids)
     }
@@ -579,19 +645,31 @@ impl Store {
     }
 
     fn list_tasks(&self, queued_only: bool) -> Result<Vec<Task>> {
+        let mut tasks = Vec::new();
+        self.visit_tasks(queued_only, |row| {
+            tasks.push(decode_task(row)?);
+            Ok(())
+        })?;
+        Ok(tasks)
+    }
+
+    fn visit_tasks(
+        &self,
+        queued_only: bool,
+        mut visit: impl FnMut(&rusqlite::Row<'_>) -> Result<()>,
+    ) -> Result<()> {
         let conn = self.connection()?;
-        let mut statement = conn.prepare(
+        let mut statement = conn.prepare_cached(
             "SELECT id, request, state, output, error, size_verified, options, progress,
              (SELECT root FROM cache_workspaces w WHERE w.id = tasks.id) AS cache_directory,
              policy, engine_title
              FROM tasks WHERE NOT ?1 OR state = 'queued' ORDER BY rowid",
         )?;
         let mut rows = statement.query([queued_only])?;
-        let mut tasks = Vec::new();
         while let Some(row) = rows.next()? {
-            tasks.push(decode_task(row)?);
+            visit(row)?;
         }
-        Ok(tasks)
+        Ok(())
     }
 
     pub fn start(&self, id: TaskId) -> Result<()> {

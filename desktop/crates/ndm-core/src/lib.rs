@@ -43,8 +43,8 @@ pub use hls::{
 };
 pub use http::{
     CHROME_USER_AGENT, DownloadProgress, HttpOptions, ProgressPhase, ProgressSnapshot,
-    ProxyOptions, SegmentSnapshot, download_http, download_http_with_client, execute_http,
-    http_filename_hint,
+    ProxyOptions, SegmentSnapshot, browser_filename, download_http, download_http_with_client,
+    execute_http, http_filename_hint,
 };
 #[cfg(windows)]
 pub use installation::shutdown_desktop_installation;
@@ -69,7 +69,7 @@ pub use speed::SpeedMeter;
 pub use store::settings::{
     COLOR_SCHEMES, DOWNLOAD_COLOR_KEYS, SettingsPatch, THEME_COLOR_KEYS, UI_LANGUAGES, parse_rgb,
 };
-pub use store::{PendingSftpHost, Store, TaskCommand};
+pub use store::{PendingSftpHost, Store, TaskCommand, TaskHistory};
 pub use task_progress::recover_task_progress;
 
 #[derive(Debug, thiserror::Error)]

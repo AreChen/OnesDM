@@ -17,7 +17,9 @@ use russh::{
     keys::{Algorithm, HashAlg, PrivateKey, PublicKey},
     server::{Auth, ChannelOpenHandle, Msg, Session, VerifiedPublicKey},
 };
-use russh_sftp::protocol::{Attrs, Data, FileAttributes, Handle, OpenFlags, Status, StatusCode};
+use russh_sftp::protocol::{
+    Attrs, Data, FileAttributes, Handle, OpenFlags, SftpHandle, Status, StatusCode,
+};
 use tempfile::TempDir;
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
@@ -131,14 +133,14 @@ impl russh_sftp::server::Handler for FileFixture {
         })
     }
 
-    async fn fstat(&mut self, id: u32, _: String) -> Result<Attrs, Self::Error> {
+    async fn fstat(&mut self, id: u32, _: SftpHandle) -> Result<Attrs, Self::Error> {
         self.stat(id, String::new()).await
     }
 
     async fn read(
         &mut self,
         id: u32,
-        _: String,
+        _: SftpHandle,
         offset: u64,
         len: u32,
     ) -> Result<Data, Self::Error> {
@@ -162,7 +164,7 @@ impl russh_sftp::server::Handler for FileFixture {
         })
     }
 
-    async fn close(&mut self, id: u32, _: String) -> Result<Status, Self::Error> {
+    async fn close(&mut self, id: u32, _: SftpHandle) -> Result<Status, Self::Error> {
         Ok(Status {
             id,
             status_code: StatusCode::Ok,
@@ -170,6 +172,14 @@ impl russh_sftp::server::Handler for FileFixture {
             language_tag: String::new(),
         })
     }
+}
+
+fn server_config(key: PrivateKey) -> Arc<russh::server::Config> {
+    let mut config = russh::server::Config::default();
+    config.keys = vec![key];
+    config.auth_rejection_time = Duration::ZERO;
+    config.auth_rejection_time_initial = Some(Duration::ZERO);
+    Arc::new(config)
 }
 
 async fn server(
@@ -180,12 +190,7 @@ async fn server(
 ) -> (String, String) {
     let key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
     let fingerprint = key.public_key().fingerprint(HashAlg::Sha256).to_string();
-    let config = Arc::new(russh::server::Config {
-        keys: vec![key],
-        auth_rejection_time: Duration::ZERO,
-        auth_rejection_time_initial: Some(Duration::ZERO),
-        ..Default::default()
-    });
+    let config = server_config(key);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -216,17 +221,7 @@ async fn sftp_trust_is_persistent_per_host_and_port_and_key_changes_require_conf
         .iter()
         .map(|key| key.public_key().fingerprint(HashAlg::Sha256).to_string())
         .collect();
-    let configs: Vec<_> = keys
-        .into_iter()
-        .map(|key| {
-            Arc::new(russh::server::Config {
-                keys: vec![key],
-                auth_rejection_time: Duration::ZERO,
-                auth_rejection_time_initial: Some(Duration::ZERO),
-                ..Default::default()
-            })
-        })
-        .collect();
+    let configs = keys.map(server_config);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let switched = Arc::new(AtomicBool::new(false));
@@ -505,12 +500,7 @@ impl Drop for ResumeSftpServer {
 async fn resume_server(content: Vec<u8>) -> ResumeSftpServer {
     let key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
     let fingerprint = key.public_key().fingerprint(HashAlg::Sha256).to_string();
-    let config = Arc::new(russh::server::Config {
-        keys: vec![key],
-        auth_rejection_time: Duration::ZERO,
-        auth_rejection_time_initial: Some(Duration::ZERO),
-        ..Default::default()
-    });
+    let config = server_config(key);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let content = Arc::new(std::sync::RwLock::new(content));

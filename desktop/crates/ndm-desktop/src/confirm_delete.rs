@@ -123,7 +123,7 @@ impl Render for ConfirmDelete {
                                 let directory = preview.directory.clone();
                                 crate::files::open_after_click(
                                     cx,
-                                    move || crate::files::open_directory(&directory),
+                                    crate::files::open_directory(directory),
                                     |this, result, cx| {
                                         this.folder_error = result.is_err();
                                         cx.notify();

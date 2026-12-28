@@ -68,7 +68,7 @@ pub fn socket_path(data_dir: &Path) -> io::Result<std::path::PathBuf> {
             && meta.is_dir() && meta.uid() == unsafe { libc::geteuid() } && meta.mode() & 0o077 == 0
         {
             let digest = Sha256::digest(data_dir.canonicalize()?.as_os_str().as_bytes());
-            let name = format!("ndm-next-{digest:x}");
+            let name = format!("ndm-next-{}", hex::encode(digest));
             return Ok(runtime.join(format!("{}.sock", &name[..25])));
         }
     }

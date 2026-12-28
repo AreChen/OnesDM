@@ -14,7 +14,7 @@ ndm-core = { path = "../ndm-core" }
 ndm-host = { path = "../ndm-host" }
 percent-encoding.workspace = true
 reqwest.workspace = true
-rquickjs = "0.14.0"
+rquickjs = "0.15"
 serde.workspace = true
 serde_json.workspace = true
 semver = "1"
@@ -26,13 +26,17 @@ tempfile = "3"
 unicode-normalization = "0.1"
 
 [target.'cfg(windows)'.dependencies]
+windows = { version = "0.62.2", features = [
+    "Win32_System_Com", "Win32_System_Ole", "Win32_System_Variant",
+    "Win32_UI_Shell_Common", "Win32_UI_WindowsAndMessaging",
+] }
 windows-sys.workspace = true
 winreg = "0.56"
 raw-window-handle = "0.6"
 
 [target.'cfg(any(windows, target_os = "macos"))'.dependencies]
 image = { version = "0.25", default-features = false, features = ["png"] }
-tray-icon = { version = "=0.26.1", default-features = false }
+tray-icon = { version = "=0.29.0", default-features = false }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
@@ -46,5 +50,6 @@ serde_json.workspace = true
 embed-resource = "3.0.12"
 
 [dev-dependencies]
+hex = "0.4"
 # Enable headless GPUI hit testing without changing release features.
 gpui-pre = { version = "=0.3.12", features = ["test-support"] }

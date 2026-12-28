@@ -299,10 +299,10 @@ async fn published_github_installer_downloads_and_verifies_without_execution() {
     .unwrap();
     verify_cached(&ready).await.unwrap();
     println!(
-        "Verified desktop {}: {} bytes, {:x}; {} download segments",
+        "Verified desktop {}: {} bytes, {}, {} download segments",
         ready.release.version,
         ready.release.bytes,
-        Sha256::digest(std::fs::read(&ready.path).unwrap()),
+        hex::encode(Sha256::digest(std::fs::read(&ready.path).unwrap())),
         transfer.progress.snapshot().segments.len()
     );
 }
@@ -310,7 +310,7 @@ async fn published_github_installer_downloads_and_verifies_without_execution() {
 #[tokio::test]
 async fn updater_uses_parallel_ranges_and_live_progress_then_reuses_verified_cache() {
     use std::sync::atomic::AtomicUsize;
-    let body = Arc::new(vec![73u8; 128 * 1024]);
+    let body = Arc::new(vec![73u8; 320 * 1024]);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let requests = Arc::new(AtomicUsize::new(0));
@@ -384,7 +384,12 @@ async fn updater_uses_parallel_ranges_and_live_progress_then_reuses_verified_cac
     let ready = task.await.unwrap().unwrap();
     assert_eq!(std::fs::read(&ready.path).unwrap(), *body);
     assert!(peak.load(Ordering::SeqCst) > 1);
-    assert_eq!(requests.load(Ordering::SeqCst), 5);
+    assert_eq!(
+        requests.load(Ordering::SeqCst),
+        4,
+        "probe also supplies part zero"
+    );
+    assert_eq!(transfer.progress.snapshot().segments.len(), 4);
     assert_eq!(transfer.progress.snapshot().downloaded, release.bytes);
     assert!(transfer.is_verifying());
     let cached = download_with_client(
@@ -397,7 +402,7 @@ async fn updater_uses_parallel_ranges_and_live_progress_then_reuses_verified_cac
     .await
     .unwrap();
     assert_eq!(cached.path, ready.path);
-    assert_eq!(requests.load(Ordering::SeqCst), 5);
+    assert_eq!(requests.load(Ordering::SeqCst), 4);
     assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
     let wrong_directory = tempfile::tempdir().unwrap();
     let mut wrong = release.clone();
@@ -413,7 +418,7 @@ async fn updater_uses_parallel_ranges_and_live_progress_then_reuses_verified_cac
     assert_eq!(result, Err(UpdateFailure::Integrity));
     assert_eq!(
         requests.load(Ordering::SeqCst),
-        6,
+        5,
         "a mismatched range total must fail before segment requests"
     );
     assert_eq!(

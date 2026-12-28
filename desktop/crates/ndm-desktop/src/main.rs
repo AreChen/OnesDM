@@ -158,11 +158,9 @@ fn main() {
         preferences.max_connections = limits.download_threads as usize;
     }
     let prepared_at_launch = store
-        .list()
+        .task_ids_in_state(TaskState::Prepared)
         .unwrap_or_default()
         .into_iter()
-        .filter(|task| task.state == TaskState::Prepared)
-        .map(|task| task.id)
         .collect();
     let runtime = Arc::new(
         tokio::runtime::Builder::new_multi_thread()

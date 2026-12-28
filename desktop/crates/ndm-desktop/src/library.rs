@@ -151,13 +151,17 @@ impl TaskIndex {
     /// A completion or a previously missing output may change the cached size.
     /// The return value can invalidate cached filter/sort results.
     pub(crate) fn update(&mut self, tasks: &[Task]) -> bool {
-        if self.documents.len() == tasks.len()
+        let indexed = self.documents.len();
+        if indexed <= tasks.len()
             && self
                 .documents
                 .iter()
                 .zip(tasks)
                 .all(|(document, task)| document.metadata.matches(task))
         {
+            // Store::list appends browser handoffs in insertion order. Keep all
+            // existing normalized text and posting lists when only adding tasks.
+            self.extend_positions(tasks, indexed);
             self.refresh_completed_sizes(tasks);
             let mut sizes_changed = false;
             for (document, task) in self.documents.iter_mut().zip(tasks) {
@@ -169,6 +173,10 @@ impl TaskIndex {
                 sizes_changed |= document.size != size;
                 document.size = size;
             }
+            if indexed < tasks.len() {
+                self.append_documents(&tasks[indexed..]);
+                return true;
+            }
             return sizes_changed;
         }
         self.rebuild(tasks);
@@ -179,12 +187,7 @@ impl TaskIndex {
     /// until that slice changes. `Recent` assumes Store::list's insertion order.
     pub(crate) fn rebuild(&mut self, tasks: &[Task]) {
         self.positions.clear();
-        self.positions.extend(
-            tasks
-                .iter()
-                .enumerate()
-                .map(|(position, task)| (task.id, position)),
-        );
+        self.extend_positions(tasks, 0);
         self.refresh_completed_sizes(tasks);
         self.documents.clear();
         self.postings.clear();
@@ -192,8 +195,23 @@ impl TaskIndex {
             positions.clear();
         }
 
-        let mut grams = HashSet::new();
-        for (position, task) in tasks.iter().enumerate() {
+        self.append_documents(tasks);
+    }
+
+    fn extend_positions(&mut self, tasks: &[Task], from: usize) {
+        self.positions.extend(
+            tasks
+                .iter()
+                .enumerate()
+                .skip(from)
+                .map(|(position, task)| (task.id, position)),
+        );
+    }
+
+    fn append_documents(&mut self, tasks: &[Task]) {
+        self.documents.reserve(tasks.len());
+        for task in tasks {
+            let position = self.documents.len();
             let name = crate::filenames::display_name(task).unwrap_or_default();
             let name = normalize(&name);
             let category = classify_name(&name);
@@ -203,16 +221,26 @@ impl TaskIndex {
                 add_url_fields(&mut fields, source);
             }
 
-            grams.clear();
+            // Tasks arrive in order, so a list's tail also tells us if this
+            // task already contributed the gram in any of its other fields.
+            let mut record = |gram| {
+                let list = self.postings.entry(gram).or_default();
+                if list.last() != Some(&position) {
+                    list.push(position);
+                }
+            };
             for field in &fields {
-                let chars: Vec<_> = field.chars().collect();
-                grams.extend(chars.iter().copied().map(Gram::One));
-                grams.extend(chars.windows(2).map(|c| Gram::Two(c[0], c[1])));
-                grams.extend(chars.windows(3).map(|c| Gram::Three(c[0], c[1], c[2])));
-            }
-            // Add each position once, in ascending order, for fast intersection.
-            for gram in &grams {
-                self.postings.entry(*gram).or_default().push(position);
+                let (mut before, mut previous) = (None, None);
+                for current in field.chars() {
+                    record(Gram::One(current));
+                    if let Some(b) = previous {
+                        record(Gram::Two(b, current));
+                        if let Some(a) = before {
+                            record(Gram::Three(a, b, current));
+                        }
+                    }
+                    (before, previous) = (previous, Some(current));
+                }
             }
             self.categories[category as usize].push(position);
             self.documents.push(IndexedTask {
@@ -325,14 +353,16 @@ impl TaskIndex {
         }
         // Grams can occur in a different order or in different fields. Verify
         // only the surviving candidates against their already normalized text.
-        candidates.retain(|&position| {
-            tokens.iter().all(|token| {
-                self.documents[position]
-                    .fields
-                    .iter()
-                    .any(|field| field.contains(token))
-            })
-        });
+        if !tokens.is_empty() {
+            candidates.retain(|&position| {
+                tokens.iter().all(|token| {
+                    self.documents[position]
+                        .fields
+                        .iter()
+                        .any(|field| field.contains(token))
+                })
+            });
+        }
         match sort {
             SortOrder::Recent => candidates.reverse(),
             SortOrder::Name => candidates.sort_unstable_by(|&a, &b| {
@@ -356,20 +386,28 @@ impl TaskIndex {
 }
 
 pub(crate) fn normalize(value: &str) -> String {
+    if value.is_ascii() {
+        return value.to_ascii_lowercase();
+    }
     value.nfkc().default_case_fold().nfkc().collect()
 }
 
 fn add_url_fields(fields: &mut Vec<String>, url: &str) {
-    let raw = normalize(url);
-    let decoded = percent_encoding::percent_decode_str(url).decode_utf8_lossy();
-    let decoded = normalize(&decoded);
-    for field in [raw, decoded] {
+    let mut add = |field: String| {
         if !field.is_empty() && !fields.contains(&field) {
             fields.push(field);
+        }
+    };
+    add(normalize(url));
+    if url.contains('%') {
+        let decoded = percent_encoding::percent_decode_str(url).decode_utf8_lossy();
+        if decoded != url {
+            add(normalize(&decoded));
         }
     }
 }
 
+#[optimize(speed)]
 fn intersect(candidates: &mut Vec<usize>, positions: &[usize]) {
     if candidates.len().saturating_mul(8) < positions.len() {
         candidates.retain(|position| positions.binary_search(position).is_ok());
@@ -790,6 +828,39 @@ mod tests {
                 .is_empty()
         );
         assert!(!index.update(&tasks));
+    }
+
+    #[test]
+    fn appending_browser_tasks_preserves_history_and_indexes_each_position_once() {
+        let mut tasks = vec![task(Some("Aaaa.zip"), "https://a.test/aaaa")];
+        let mut index = build_index(&tasks);
+        let first_name = index.documents[0].fields[0].as_ptr();
+        let mut next = task(Some("aaaa.csv"), "https://a.test/aaaa/%E6%B5%8B%E8%AF%95");
+        next.request.expected_size = Some(42);
+        tasks.push(next);
+        tasks.push(task(Some("aaaa.zip"), "https://a.test/aaaa"));
+        assert!(index.update(&tasks));
+        assert_eq!(index.documents[0].fields[0].as_ptr(), first_name);
+        assert_eq!(index.known_size(tasks[1].id), Some(42));
+        assert_eq!(
+            index.filter("aaa", Category::All, SortOrder::Recent),
+            [2, 1, 0]
+        );
+        assert_eq!(
+            index.filter("测试", Category::Documents, SortOrder::Recent),
+            [1]
+        );
+        assert_eq!(
+            index.filter("", Category::Archives, SortOrder::Recent),
+            [2, 0]
+        );
+        assert!(!index.update(&tasks));
+        tasks.remove(0);
+        assert!(index.update(&tasks));
+        assert_eq!(
+            index.filter("aaa", Category::All, SortOrder::Recent),
+            [1, 0]
+        );
     }
 
     #[test]

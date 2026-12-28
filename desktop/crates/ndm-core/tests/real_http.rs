@@ -186,7 +186,7 @@ async fn real_http_download_follows_redirects_and_publishes_complete_output() {
     if let Some(expected) = expected_bytes.or(advertised_full_size) {
         assert_eq!(counted, expected, "complete downloaded length mismatch");
     }
-    let actual_sha256 = format!("{:x}", digest.finalize());
+    let actual_sha256 = hex::encode(digest.finalize());
     if let Some(expected) = expected_sha256 {
         assert!(
             actual_sha256.eq_ignore_ascii_case(&expected),

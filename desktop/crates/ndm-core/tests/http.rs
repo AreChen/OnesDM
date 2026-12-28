@@ -17,7 +17,8 @@ use axum::{
 use bytes::Bytes;
 use ndm_core::{
     DownloadFailure, DownloadProgress, Error, HttpOptions, HttpStage, NewTask, ProxyMode,
-    ProxyOptions, ProxyRoute, Store, TaskId, TaskState, download_http, execute_http,
+    ProxyOptions, ProxyRoute, Store, TaskId, TaskState, download_http, download_http_with_client,
+    execute_http,
 };
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
@@ -134,12 +135,13 @@ async fn digest_bound_ranges_handle_rotating_urls_and_reject_corrupt_bytes() {
                             let range = headers.get(header::RANGE).and_then(|v| v.to_str().ok());
                             assert!(!headers.contains_key(header::IF_RANGE));
                             let n = expected.len();
-                            if range == Some("bytes=0-0") {
+                            if matches!(range, Some("bytes=0-0" | "bytes=0-65535")) {
+                                let end = if range == Some("bytes=0-0") { 0 } else { 65535 };
                                 return Response::builder()
                                     .status(206)
                                     .header("repr-digest", repr)
-                                    .header(header::CONTENT_RANGE, format!("bytes 0-0/{n}"))
-                                    .body(Body::from(vec![expected[0]]))
+                                    .header(header::CONTENT_RANGE, format!("bytes 0-{end}/{n}"))
+                                    .body(Body::from(expected[..=end].to_vec()))
                                     .unwrap();
                             }
                             if let Some(range) = range {
@@ -282,6 +284,22 @@ async fn digest_bound_ranges_handle_rotating_urls_and_reject_corrupt_bytes() {
     }
 }
 
+fn file_sha256(path: &std::path::Path) -> (u64, String) {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path).unwrap();
+    let mut digest = Sha256::new();
+    let mut buffer = vec![0; 256 * 1024];
+    let mut bytes = 0;
+    loop {
+        let n = file.read(&mut buffer).unwrap();
+        if n == 0 {
+            return (bytes, hex::encode(digest.finalize()));
+        }
+        bytes += n as u64;
+        digest.update(&buffer[..n]);
+    }
+}
+
 fn receiving_ranges(progress: &DownloadProgress) -> usize {
     progress
         .snapshot()
@@ -361,9 +379,7 @@ async fn public_modelscope_resolve_keeps_verified_ranges() {
             snap.http
         );
         assert!(snap.segments.len() >= threads);
-        let mut digest = Sha256::new();
-        std::io::copy(&mut std::fs::File::open(path).unwrap(), &mut digest).unwrap();
-        assert_eq!(hex::encode(digest.finalize()), hash);
+        assert_eq!(file_sha256(&path).1, hash);
         println!(
             "{mode:?} {file} {threads} threads: {peak} concurrently receiving, {} verified segments",
             snap.segments.len()
@@ -486,9 +502,8 @@ async fn public_model_repositories_use_verified_parallel_ranges() {
             output.file_name().unwrap(),
             "seedvr2_ema_vae_fp16.safetensors"
         );
-        let mut digest = Sha256::new();
-        let bytes = std::io::copy(&mut std::fs::File::open(output).unwrap(), &mut digest).unwrap();
-        assert_eq!(hex::encode(digest.finalize()), HASH);
+        let (bytes, digest) = file_sha256(&output);
+        assert_eq!(digest, HASH);
         assert_eq!(
             progress.snapshot().http.unwrap().range_mode,
             Some(ndm_core::HttpRangeMode::VerifiedSha256)
@@ -507,12 +522,32 @@ async fn missing_suggested_filename_uses_content_disposition_or_url_safely() {
         .route("/header", get(|| async {
             ([(header::CONTENT_DISPOSITION, "attachment; filename=\"fallback.bin\"; filename*=UTF-8''%E4%B8%8B%E8%BD%BD.bin")], "hello")
         }))
-        .route("/files/from-url.bin", get(|| async { "hello" }));
+        .route("/plain", get(|| async {
+            ([(header::CONTENT_DISPOSITION, "attachment; filename=\"E388.180204++++++++++.mkv\"")], "hello")
+        }))
+        .route("/extended", get(|| async {
+            ([(header::CONTENT_DISPOSITION, "attachment; filename*=UTF-8''raw++++.txt")], "hello")
+        }))
+        .route("/escaped", get(|| async {
+            ([(header::CONTENT_DISPOSITION, "attachment; filename*=UTF-8''encoded%2B%2B%2B%2B.txt")], "hello")
+        }))
+        .route("/files/{name}", get(|| async { "hello" }));
     tokio::spawn(async move {
         axum::serve(listener, app).await.unwrap();
     });
     for (url_path, expected) in [
         ("header", "下载.bin"),
+        ("plain", "E388.180204 .mkv"),
+        ("extended", "raw .txt"),
+        ("escaped", "encoded++++.txt"),
+        ("files/movie++++++++++.mkv", "movie .mkv"),
+        ("files/a%2B%2B%2B%2B.txt", "a++++.txt"),
+        ("files/C++.zip", "C++.zip"),
+        ("files/get?filename=query++++++++++.zip", "query .zip"),
+        (
+            "files/get?filename=symbol%2B%2B%2B%2B.zip",
+            "symbol++++.zip",
+        ),
         ("files/from-url.bin", "from-url.bin"),
     ] {
         let mut req = request(dir.path(), format!("http://{address}/{url_path}"));
@@ -532,12 +567,17 @@ async fn missing_suggested_filename_uses_content_disposition_or_url_safely() {
 #[derive(Clone, Copy)]
 enum Mode {
     Ranges,
+    UnvalidatedRanges,
     IgnoreRangeUnknownLength,
     MalformedRange,
     MalformedSegment,
     DropOnce,
     ShortOnce,
     OversizeOnce,
+    HoldLastRange,
+    TailStalls,
+    TailDrip,
+    TailRetryAfter,
     WaitForThirdRange,
     LimitParallelRanges,
 }
@@ -573,11 +613,16 @@ async fn respond(State(fixture): State<Fixture>, headers: HeaderMap) -> Response
     let usable_range = matches!(
         fixture.mode,
         Mode::Ranges
+            | Mode::UnvalidatedRanges
             | Mode::MalformedRange
             | Mode::MalformedSegment
             | Mode::DropOnce
             | Mode::OversizeOnce
             | Mode::ShortOnce
+            | Mode::HoldLastRange
+            | Mode::TailStalls
+            | Mode::TailDrip
+            | Mode::TailRetryAfter
             | Mode::WaitForThirdRange
             | Mode::LimitParallelRanges
     ) && range.is_some()
@@ -587,22 +632,28 @@ async fn respond(State(fixture): State<Fixture>, headers: HeaderMap) -> Response
         let (start, end) = value.split_once('-').unwrap();
         (
             start.parse::<usize>().unwrap(),
-            end.parse::<usize>().unwrap(),
+            if end.is_empty() {
+                data.len() - 1
+            } else {
+                end.parse::<usize>().unwrap().min(data.len() - 1)
+            },
         )
     } else {
         (0, data.len() - 1)
     };
     let selected = data[start..=end].to_vec();
-    let mut response = Response::builder()
-        .status(if usable_range {
-            StatusCode::PARTIAL_CONTENT
-        } else {
-            StatusCode::OK
-        })
-        .header(header::ETAG, etag);
+    let mut response = Response::builder().status(if usable_range {
+        StatusCode::PARTIAL_CONTENT
+    } else {
+        StatusCode::OK
+    });
+    if !matches!(fixture.mode, Mode::UnvalidatedRanges) {
+        response = response.header(header::ETAG, etag);
+    }
     if usable_range {
         let content_range = if matches!(fixture.mode, Mode::MalformedRange)
-            || (matches!(fixture.mode, Mode::MalformedSegment) && range != Some("bytes=0-0"))
+            || (matches!(fixture.mode, Mode::MalformedSegment)
+                && headers.contains_key(header::IF_RANGE))
         {
             format!("bytes 1-1/{}", data.len())
         } else {
@@ -618,6 +669,39 @@ async fn respond(State(fixture): State<Fixture>, headers: HeaderMap) -> Response
     }
     if usable_range && range != Some("bytes=0-0") {
         match fixture.mode {
+            Mode::TailStalls
+                if start == data.len() * 14 / 16
+                    && !fixture.dropped.swap(true, Ordering::SeqCst) =>
+            {
+                // The server accepts this range but withholds all headers.
+                tokio::time::sleep(Duration::from_secs(12)).await;
+            }
+            Mode::TailStalls if start == data.len() * 15 / 16 => {
+                // Stop sending halfway through a buffered write. Retrying this
+                // same range instead of its missing suffix stalls a second time.
+                use futures_util::StreamExt;
+                let first = Bytes::copy_from_slice(&selected[..8192]);
+                let rest = Bytes::copy_from_slice(&selected[8192..]);
+                let stream =
+                    futures_util::stream::once(async move { Ok::<_, std::io::Error>(first) })
+                        .chain(futures_util::stream::once(async move {
+                            tokio::time::sleep(Duration::from_secs(12)).await;
+                            Ok(rest)
+                        }));
+                return response
+                    .header(header::CONTENT_LENGTH, selected.len())
+                    .body(Body::from_stream(stream))
+                    .unwrap();
+            }
+            Mode::TailRetryAfter
+                if end + 1 == data.len() && !fixture.dropped.swap(true, Ordering::SeqCst) =>
+            {
+                return Response::builder()
+                    .status(429)
+                    .header(header::RETRY_AFTER, "4")
+                    .body(Body::empty())
+                    .unwrap();
+            }
             Mode::OversizeOnce if !fixture.dropped.swap(true, Ordering::SeqCst) => {
                 use futures_util::StreamExt;
                 let body = futures_util::stream::iter([Ok::<_, std::io::Error>(Bytes::from(
@@ -635,7 +719,22 @@ async fn respond(State(fixture): State<Fixture>, headers: HeaderMap) -> Response
                     .body(Body::from(selected[..8192].to_vec()))
                     .unwrap();
             }
-            Mode::WaitForThirdRange | Mode::LimitParallelRanges if start == 0 => {
+            Mode::HoldLastRange
+                if end + 1 == data.len() && !fixture.dropped.swap(true, Ordering::SeqCst) =>
+            {
+                fixture.gate.notified().await;
+                if fixture.rejections.load(Ordering::SeqCst) != 0 {
+                    return Response::builder()
+                        .status(StatusCode::RANGE_NOT_SATISFIABLE)
+                        .body(Body::empty())
+                        .unwrap();
+                }
+            }
+            Mode::WaitForThirdRange if start == 0 => {
+                fixture.gate.notified().await;
+            }
+            Mode::LimitParallelRanges if !headers.contains_key(header::IF_RANGE) => {}
+            Mode::LimitParallelRanges if start < data.len() / 2 => {
                 fixture.gate.notified().await;
             }
             Mode::WaitForThirdRange if number == 4 => fixture.gate.notify_one(),
@@ -686,14 +785,20 @@ async fn respond(State(fixture): State<Fixture>, headers: HeaderMap) -> Response
         return response.body(Body::from_stream(stream)).unwrap();
     }
     let chunks: Vec<Bytes> = selected.chunks(8192).map(Bytes::copy_from_slice).collect();
-    let delay = fixture.slow;
+    let delay = if matches!(fixture.mode, Mode::TailDrip) && end + 1 == data.len() {
+        500
+    } else if fixture.slow {
+        8
+    } else {
+        0
+    };
     let sent_bytes = fixture.sent_bytes.clone();
     let stream = futures_util::stream::unfold(chunks.into_iter(), move |mut chunks| {
         let sent_bytes = sent_bytes.clone();
         async move {
             let chunk = chunks.next()?;
-            if delay {
-                tokio::time::sleep(Duration::from_millis(8)).await;
+            if delay > 0 {
+                tokio::time::sleep(Duration::from_millis(delay)).await;
             }
             sent_bytes.fetch_add(chunk.len(), Ordering::SeqCst);
             Some((Ok::<_, std::io::Error>(chunk), chunks))
@@ -762,6 +867,319 @@ fn data(seed: usize) -> Vec<u8> {
     (0..524_288)
         .map(|i| ((i * 17 + seed) % 251) as u8)
         .collect()
+}
+
+#[tokio::test]
+async fn a_complete_first_response_is_used_once_with_or_without_a_validator() {
+    for (bytes, connections, header) in [
+        (1, 16, "bytes=0-65535"),
+        (48 * 1024, 16, "bytes=0-65535"),
+        (64 * 1024, 16, "bytes=0-65535"),
+        (512 * 1024, 1, "bytes=0-"),
+    ] {
+        for mode in [Mode::Ranges, Mode::UnvalidatedRanges] {
+            let dir = TempDir::new().unwrap();
+            let expected = data(3)[..bytes].to_vec();
+            let (server, url) = fixture(mode, expected.clone(), false).await;
+            let progress = DownloadProgress::default();
+            let output = download_http_with_client(
+                &request(dir.path(), url),
+                TaskId::new_v4(),
+                &HttpOptions {
+                    max_connections: connections,
+                    ..Default::default()
+                },
+                CancellationToken::new(),
+                progress.clone(),
+                reqwest::Client::builder().no_proxy().build().unwrap(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(std::fs::read(output).unwrap(), expected);
+            assert_eq!(server.ranges.lock().unwrap().as_slice(), [header]);
+            assert_eq!(server.sent_bytes.load(Ordering::SeqCst), bytes);
+            let state = progress.snapshot();
+            assert_eq!(state.downloaded, bytes as u64);
+            assert_eq!(state.transferred, bytes as u64);
+            assert_eq!(state.merged, 0);
+        }
+    }
+}
+
+#[tokio::test]
+async fn idle_tail_requests_restart_only_the_missing_bytes() {
+    tail_fixture(Mode::TailStalls).await;
+}
+
+#[tokio::test]
+async fn a_slow_but_progressing_tail_is_not_restarted() {
+    tail_fixture(Mode::TailDrip).await;
+}
+
+#[tokio::test]
+async fn tail_guard_respects_server_backoff() {
+    tail_fixture(Mode::TailRetryAfter).await;
+}
+
+async fn tail_fixture(mode: Mode) {
+    let dir = TempDir::new().unwrap();
+    let expected = data(71).repeat(2);
+    let (server, url) = fixture(mode, expected.clone(), false).await;
+    let progress = DownloadProgress::default();
+    let start = std::time::Instant::now();
+    let output = tokio::time::timeout(
+        Duration::from_secs(9),
+        download_http_with_client(
+            &request(dir.path(), url),
+            TaskId::new_v4(),
+            &HttpOptions::default(),
+            CancellationToken::new(),
+            progress.clone(),
+            reqwest::Client::builder().no_proxy().build().unwrap(),
+        ),
+    )
+    .await
+    .expect("tail remained blocked")
+    .unwrap();
+    let elapsed = start.elapsed();
+    let state = progress.snapshot();
+    let details = state.http.unwrap();
+    assert_eq!(state.transferred, expected.len() as u64);
+    assert_eq!(state.merged, state.transferred);
+    assert_eq!(std::fs::read(output).unwrap(), expected);
+    assert_eq!(
+        details.range_mode,
+        Some(ndm_core::HttpRangeMode::StrongEtag)
+    );
+    let ranges = server.ranges.lock().unwrap();
+    match mode {
+        Mode::TailStalls => {
+            assert_eq!(details.tail_header_retries, 1);
+            assert_eq!(details.tail_body_retries, 1);
+            assert_eq!(ranges.len(), 18);
+            assert!(ranges.iter().any(|s| s == "bytes=991232-1048575"));
+            println!(
+                "recovered two 12s stalls in {elapsed:?}, {} bytes received",
+                state.transferred
+            );
+        }
+        Mode::TailDrip | Mode::TailRetryAfter => {
+            assert_eq!(details.tail_header_retries, 0);
+            assert_eq!(details.tail_body_retries, 0);
+            assert_eq!(
+                ranges.len(),
+                if matches!(mode, Mode::TailDrip) {
+                    16
+                } else {
+                    17
+                }
+            );
+            assert!(elapsed >= Duration::from_secs(4));
+        }
+        _ => unreachable!(),
+    }
+}
+
+#[tokio::test]
+async fn stages_completed_prefix_before_the_last_response_and_keeps_it_resumable() {
+    enum Finish {
+        Normal,
+        Pause,
+        Reject,
+    }
+    for finish in [Finish::Normal, Finish::Pause, Finish::Reject] {
+        let dir = TempDir::new().unwrap();
+        let expected = data(99);
+        let (server, url) = fixture(Mode::HoldLastRange, expected.clone(), false).await;
+        let task = request(dir.path(), url);
+        let id = TaskId::new_v4();
+        let options = HttpOptions {
+            max_connections: 2,
+            ..Default::default()
+        };
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let cancel = CancellationToken::new();
+        let progress = DownloadProgress::default();
+        let transfer = download_http_with_client(
+            &task,
+            id,
+            &options,
+            cancel.clone(),
+            progress.clone(),
+            client.clone(),
+        );
+        let check = async {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while progress.snapshot().merged == 0 || !server.dropped.load(Ordering::SeqCst) {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap();
+            let state = progress.snapshot();
+            assert_eq!(state.phase, ndm_core::ProgressPhase::Downloading);
+            assert_eq!(state.merged, expected.len() as u64 / 2);
+            assert_eq!(state.transferred, state.merged);
+            assert!(!dir.path().join("file.bin").exists());
+            if matches!(finish, Finish::Pause) {
+                cancel.cancel();
+            } else {
+                if matches!(finish, Finish::Reject) {
+                    server.rejections.store(1, Ordering::SeqCst);
+                }
+                server.gate.notify_one();
+            }
+        };
+        let (result, ()) = tokio::join!(transfer, check);
+        let path = if matches!(finish, Finish::Pause) {
+            assert!(matches!(result, Err(Error::Cancelled)));
+            assert!(std::fs::read_dir(dir.path()).unwrap().all(|f| {
+                !f.unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".ndm-next-publish-")
+            }));
+            server.gate.notify_one();
+            let resumed = DownloadProgress::default();
+            let path = download_http_with_client(
+                &task,
+                id,
+                &options,
+                CancellationToken::new(),
+                resumed.clone(),
+                client,
+            )
+            .await
+            .unwrap();
+            assert_eq!(resumed.snapshot().transferred, expected.len() as u64 / 2);
+            path
+        } else if matches!(finish, Finish::Reject) {
+            let state = progress.snapshot();
+            assert_eq!(state.merged, 0);
+            assert_eq!(state.transferred, expected.len() as u64 * 3 / 2);
+            assert_eq!(
+                state.http.unwrap().range_mode,
+                Some(ndm_core::HttpRangeMode::SegmentFallback)
+            );
+            result.unwrap()
+        } else {
+            assert_eq!(progress.snapshot().transferred, expected.len() as u64);
+            assert_eq!(progress.snapshot().merged, expected.len() as u64);
+            result.unwrap()
+        };
+        assert_eq!(std::fs::read(path).unwrap(), expected);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+}
+
+#[tokio::test]
+async fn parallel_ranges_cover_every_byte_once_including_the_first_response() {
+    for known_size in [false, true] {
+        let dir = TempDir::new().unwrap();
+        let expected = data(9).repeat(6);
+        let (server, url) = fixture(Mode::Ranges, expected.clone(), false).await;
+        let mut task = request(dir.path(), url);
+        task.expected_size = known_size.then_some(expected.len() as u64);
+        let progress = DownloadProgress::default();
+        let output = download_http_with_client(
+            &task,
+            TaskId::new_v4(),
+            &HttpOptions::default(),
+            CancellationToken::new(),
+            progress.clone(),
+            reqwest::Client::builder().no_proxy().build().unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(std::fs::read(output).unwrap(), expected);
+        let mut spans: Vec<(usize, usize)> = server
+            .ranges
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|range| {
+                let (start, end) = range
+                    .strip_prefix("bytes=")
+                    .unwrap()
+                    .split_once('-')
+                    .unwrap();
+                (start.parse().unwrap(), end.parse().unwrap())
+            })
+            .collect();
+        spans.sort_unstable();
+        assert_eq!(spans.len(), if known_size { 16 } else { 17 });
+        let mut next = 0;
+        for (start, end) in spans {
+            assert_eq!(start, next);
+            next = end + 1;
+        }
+        assert_eq!(next, expected.len());
+        assert_eq!(server.sent_bytes.load(Ordering::SeqCst), next);
+        let state = progress.snapshot();
+        assert_eq!(state.transferred, next as u64);
+        assert_eq!(state.merged, next as u64);
+    }
+}
+
+#[tokio::test]
+async fn early_full_body_disconnect_restarts_once_without_mixing_or_dropping_the_digest() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use futures_util::StreamExt;
+    for second in ["complete", "tampered", "drop"] {
+        let dir = TempDir::new().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/file", listener.local_addr().unwrap());
+        let requests = Arc::new(AtomicUsize::new(0));
+        let count = requests.clone();
+        let app = Router::new().route(
+            "/file",
+            get(move |headers: HeaderMap| {
+                let first = count.fetch_add(1, Ordering::Relaxed) == 0;
+                async move {
+                    assert_eq!(headers.contains_key(header::RANGE), first);
+                    if !first && second != "drop" {
+                        return Response::new(Body::from(second));
+                    }
+                    let digest = STANDARD.encode(Sha256::digest(b"complete"));
+                    let chunks = futures_util::stream::iter([Ok::<_, std::io::Error>("bad")])
+                        .chain(futures_util::stream::once(async {
+                            tokio::time::sleep(Duration::from_millis(40)).await;
+                            Err(std::io::Error::from(std::io::ErrorKind::ConnectionReset))
+                        }));
+                    Response::builder()
+                        .header(header::CONTENT_LENGTH, 8)
+                        .header("repr-digest", format!("sha-256=:{digest}:"))
+                        .body(Body::from_stream(chunks))
+                        .unwrap()
+                }
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let progress = DownloadProgress::default();
+        let result = download_http_with_client(
+            &request(dir.path(), url),
+            TaskId::new_v4(),
+            &HttpOptions::default(),
+            CancellationToken::new(),
+            progress.clone(),
+            reqwest::Client::builder().no_proxy().build().unwrap(),
+        )
+        .await;
+        assert_eq!(requests.load(Ordering::Relaxed), 2);
+        if second == "complete" {
+            assert_eq!(std::fs::read(result.unwrap()).unwrap(), b"complete");
+            assert_eq!(progress.snapshot().downloaded, 8);
+            assert_eq!(progress.snapshot().transferred, 11);
+        } else {
+            if second == "drop" {
+                assert!(matches!(result, Err(Error::Network(_))));
+            } else {
+                assert!(matches!(result, Err(Error::ChecksumMismatch)));
+            }
+            assert!(!dir.path().join("file.bin").exists());
+        }
+        server.abort();
+    }
 }
 
 #[tokio::test]
@@ -862,7 +1280,7 @@ async fn a_throttled_parallel_range_finishes_after_the_healthy_sibling() {
     assert_eq!(
         ranges
             .iter()
-            .filter(|range| *range == "bytes=0-262143")
+            .filter(|range| *range == "bytes=65536-262143")
             .count(),
         1
     );
@@ -934,15 +1352,7 @@ async fn oversized_chunked_range_is_rejected_without_filling_disk() {
             "/file",
             get(|headers: HeaderMap| async move {
                 let range = headers.get(header::RANGE).and_then(|v| v.to_str().ok());
-                if range == Some("bytes=0-0") {
-                    return Response::builder()
-                        .status(StatusCode::PARTIAL_CONTENT)
-                        .header(header::CONTENT_RANGE, "bytes 0-0/1024")
-                        .header(header::ETAG, "\"version-1\"")
-                        .body(Body::from("x"))
-                        .unwrap();
-                }
-                if range == Some("bytes=0-1023") {
+                if range == Some("bytes=0-") {
                     let stream = futures_util::stream::iter([Ok::<_, std::io::Error>(
                         Bytes::from(vec![b'x'; 4096]),
                     )])
@@ -1186,9 +1596,41 @@ async fn changed_link_does_not_mix_old_partial_content_even_if_etag_matches() {
 }
 
 #[tokio::test]
+async fn large_layout_resumes_the_last_part_with_a_lower_connection_limit() {
+    let dir = TempDir::new().unwrap();
+    let expected = data(11);
+    let (server, url) = fixture(Mode::Ranges, expected.clone(), false).await;
+    let id = TaskId::new_v4();
+    let cache = seed_range_manifest(dir.path(), id, &url, expected.len(), 128);
+    let part_size = expected.len() / 128;
+    for (index, bytes) in expected.chunks_exact(part_size).enumerate() {
+        let count = if index == 127 { 123 } else { bytes.len() };
+        std::fs::write(cache.join(format!("segment-{index}.part")), &bytes[..count]).unwrap();
+    }
+    let progress = DownloadProgress::default();
+    let output = download_http_with_client(
+        &request(dir.path(), url),
+        id,
+        &HttpOptions {
+            max_connections: 3,
+            ..Default::default()
+        },
+        CancellationToken::new(),
+        progress.clone(),
+        reqwest::Client::builder().no_proxy().build().unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(progress.snapshot().transferred, (part_size - 123) as u64);
+    assert_eq!(server.ranges.lock().unwrap().len(), 2);
+    assert_eq!(std::fs::read(output).unwrap(), expected);
+    assert!(!cache.exists());
+}
+
+#[tokio::test]
 async fn paused_download_keeps_its_layout_after_connection_settings_change() {
     let dir = TempDir::new().unwrap();
-    let expected = data(6);
+    let expected = data(6).repeat(2);
     let connections = HttpOptions::default().max_connections;
     let segment_bytes = expected.len() as u64 / connections as u64;
     let (server, url) = fixture(Mode::Ranges, expected.clone(), true).await;
@@ -1304,7 +1746,7 @@ async fn queued_task_executes_and_persists_its_completed_output() {
 #[tokio::test]
 async fn progress_reports_real_parallel_segment_bytes_and_completion() {
     let dir = TempDir::new().unwrap();
-    let expected = data(10);
+    let expected = data(10).repeat(2);
     let (_, url) = fixture(Mode::Ranges, expected.clone(), true).await;
     let id = TaskId::new_v4();
     let store = Arc::new(Store::open(&dir.path().join("tasks.db")).unwrap());
@@ -1560,10 +2002,13 @@ async fn cross_origin_redirect_keeps_segments_and_user_agent_without_forwarding_
     });
     let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin_address = origin.local_addr().unwrap();
-    let redirect_url = format!("http://{destination_address}/file");
+    let redirect_url = format!("http://{destination_address}/file?sig=short-lived");
+    let redirects = Arc::new(AtomicUsize::new(0));
+    let calls = redirects.clone();
     let redirector = Router::new().route(
         "/redirect",
         get(move || {
+            calls.fetch_add(1, Ordering::SeqCst);
             let redirect_url = redirect_url.clone();
             async move { (StatusCode::FOUND, [(header::LOCATION, redirect_url)]) }
         }),
@@ -1610,17 +2055,125 @@ async fn cross_origin_redirect_keeps_segments_and_user_agent_without_forwarding_
     );
     let task = store.get(id).unwrap().unwrap();
     assert_eq!(task.size_verified, Some(true));
+    assert_eq!(redirects.load(Ordering::SeqCst), 1);
     let captured = captured.lock().unwrap();
     assert_eq!(captured.len(), 5);
     for headers in captured.iter() {
         assert_eq!(headers[header::USER_AGENT], "NDM test task");
-        if headers[header::RANGE] != "bytes=0-0" {
+        if headers[header::RANGE] != "bytes=0-65535" {
             assert_eq!(headers[header::IF_RANGE], "\"fixture-model\"");
         }
         assert!(!headers.contains_key(header::COOKIE));
         assert!(!headers.contains_key(header::AUTHORIZATION));
         assert!(!headers.contains_key("x-api-key"));
         assert!(!headers.contains_key(header::REFERER));
+    }
+}
+
+#[tokio::test]
+async fn expired_redirect_re_resolves_at_source_and_checks_the_original_revision() {
+    use axum::http::Uri;
+    for changed in [false, true] {
+        let dir = TempDir::new().unwrap();
+        let expected = Bytes::from(data(7));
+        let stale = Arc::new(AtomicUsize::new(0));
+        let destination = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = destination.local_addr().unwrap();
+        let receiver = Router::new().route(
+            "/file",
+            get({
+                let body = expected.clone();
+                let stale = stale.clone();
+                move |headers: HeaderMap, uri: Uri| {
+                    let body = body.clone();
+                    let stale = stale.clone();
+                    async move {
+                        assert!(!headers.contains_key(header::COOKIE));
+                        let Some(range) = headers.get(header::RANGE) else {
+                            return Response::new(Body::from(body));
+                        };
+                        let first = !headers.contains_key(header::IF_RANGE);
+                        if !first && uri.query() == Some("sig=initial") {
+                            stale.fetch_add(1, Ordering::SeqCst);
+                            return Response::builder().status(403).body(Body::empty()).unwrap();
+                        }
+                        let (start, end) = range.to_str().unwrap()[6..].split_once('-').unwrap();
+                        let start = start.parse::<usize>().unwrap();
+                        let end = end.parse::<usize>().unwrap();
+                        let changed = !first && changed;
+                        Response::builder()
+                            .status(206)
+                            .header(
+                                header::ETAG,
+                                if changed { "\"other\"" } else { "\"original\"" },
+                            )
+                            .header(
+                                header::CONTENT_RANGE,
+                                format!("bytes {start}-{end}/{}", body.len()),
+                            )
+                            .body(if changed {
+                                Body::from(vec![0; end - start + 1])
+                            } else {
+                                Body::from(body.slice(start..=end))
+                            })
+                            .unwrap()
+                    }
+                }
+            }),
+        );
+        tokio::spawn(async move { axum::serve(destination, receiver).await.unwrap() });
+        let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/repo", origin.local_addr().unwrap());
+        let router = Router::new().route(
+            "/repo",
+            get(move |headers: HeaderMap| async move {
+                assert!(headers.contains_key(header::COOKIE));
+                let ticket = if headers.contains_key(header::IF_RANGE) {
+                    "refreshed"
+                } else {
+                    "initial"
+                };
+                (
+                    StatusCode::FOUND,
+                    [(
+                        header::LOCATION,
+                        format!("http://{address}/file?sig={ticket}"),
+                    )],
+                )
+            }),
+        );
+        tokio::spawn(async move { axum::serve(origin, router).await.unwrap() });
+        let mut task = request(dir.path(), url);
+        task.headers.insert("Cookie".into(), "fixture=1".into());
+        let progress = DownloadProgress::default();
+        let output = download_http_with_client(
+            &task,
+            TaskId::new_v4(),
+            &HttpOptions {
+                max_connections: 2,
+                ..Default::default()
+            },
+            CancellationToken::new(),
+            progress.clone(),
+            reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .no_proxy()
+                .build()
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert!((1..=2).contains(&stale.load(Ordering::SeqCst)));
+        assert_eq!(std::fs::read(output).unwrap(), expected);
+        let mode = progress.snapshot().http.unwrap().range_mode;
+        assert_eq!(
+            mode,
+            Some(if changed {
+                ndm_core::HttpRangeMode::SegmentFallback
+            } else {
+                ndm_core::HttpRangeMode::StrongEtag
+            })
+        );
     }
 }
 
@@ -1698,7 +2251,7 @@ async fn a_growing_attachment_is_verified_against_the_full_response_length() {
                 )
                 .header(header::LAST_MODIFIED, "Wed, 02 Dec 2026 00:00:00 GMT");
             if let Some(range) = headers.get(header::RANGE) {
-                assert_eq!(range, "bytes=0-0");
+                assert_eq!(range, "bytes=0-65535");
                 response = response
                     .status(StatusCode::PARTIAL_CONTENT)
                     .header(header::CONTENT_RANGE, "bytes 0-0/6");
@@ -1741,7 +2294,7 @@ async fn range_without_a_strong_etag_still_rejects_an_incomplete_full_response()
         "/repo",
         get(|headers: HeaderMap| async move {
             if headers.contains_key(header::RANGE) {
-                assert_eq!(headers[header::RANGE], "bytes=0-0");
+                assert_eq!(headers[header::RANGE], "bytes=0-65535");
                 return Response::builder()
                     .status(StatusCode::PARTIAL_CONTENT)
                     .header(header::CONTENT_RANGE, "bytes 0-0/14")
@@ -2036,7 +2589,7 @@ async fn changing_redirect_destinations_cannot_mix_different_files_with_same_eta
             async move {
                 let range = headers.get(header::RANGE).and_then(|v| v.to_str().ok());
                 let destination = match range {
-                    None | Some("bytes=0-0") => a,
+                    None | Some("bytes=0-65535") => a,
                     Some(_) if counter.fetch_add(1, Ordering::SeqCst).is_multiple_of(2) => b,
                     Some(_) => a,
                 };
