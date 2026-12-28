@@ -109,6 +109,7 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           ref: refs/tags/${{ env.RELEASE_TAG }}
+          fetch-depth: 0
           persist-credentials: false
       - name: Validate artifact provenance
         env:
@@ -121,14 +122,35 @@ jobs:
           [[ "$RELEASE_TAG" =~ ^desktop-v[0-9]+\.[0-9]+\.[0-9]+$ ]]
           [[ "$ARTIFACT_RUN_ID" =~ ^[0-9]+$ && "$ARM64_RUN_ID" =~ ^[0-9]+$ ]]
           [[ "$SOURCE_SHA" == "$(git rev-parse HEAD)" ]]
-          # Jobs in this run checked out SOURCE_SHA. Reused artifacts must
-          # independently prove that their run was on that exact commit.
-          for id in "$ARTIFACT_RUN_ID" "$ARM64_RUN_ID"; do
-            if [[ "$id" != "$GITHUB_RUN_ID" ]]; then
-              run_sha=$(gh api "repos/$GH_REPO/actions/runs/$id" --jq '.head_sha')
-              [[ "$run_sha" == "$SOURCE_SHA" ]]
-            fi
-          done
+          verify_source() {
+            local id="$1" api run run_sha pin
+            [[ "$id" != "$GITHUB_RUN_ID" ]] || return 0
+            api="repos/$GH_REPO/actions/runs/$id"
+            run=$(gh api "$api")
+            run_sha=$(jq -er '.head_sha' <<< "$run")
+            [[ "$run_sha" =~ ^[a-f0-9]{40}$ ]]
+            [[ "$run_sha" != "$SOURCE_SHA" ]] || return 0
+
+            # A rebuild dispatched on main has a workflow SHA and a separate
+            # checkout SHA. Require the original source, unchanged builders,
+            # and the successful pin job's record of the exact tag commit.
+            jq -e --arg repo "$GH_REPO" '
+              .event == "workflow_dispatch" and .head_branch == "main" and
+              .head_repository.full_name == $repo and .path == ".github/workflows/release.yml"
+            ' <<< "$run" >/dev/null
+            git merge-base --is-ancestor "$SOURCE_SHA" "$run_sha"
+            git merge-base --is-ancestor "$run_sha" "$GITHUB_SHA"
+            git diff --exit-code "$SOURCE_SHA" "$run_sha" -- . ':(exclude).github/workflows/*'
+            git diff --exit-code "$run_sha" "$GITHUB_SHA" -- .github/workflows/ ':(exclude).github/workflows/release.yml'
+            pin=$(gh api "$api/jobs?per_page=100" --jq '.jobs[] | select(.name == "Pin build source" and .conclusion == "success") | .id')
+            [[ "$pin" =~ ^[0-9]+$ ]]
+            gh api "repos/$GH_REPO/actions/jobs/$pin/logs" > "$RUNNER_TEMP/pin-$pin.log"
+            grep -Eq "^[0-9TZ:.-]+[[:space:]]+SOURCE_SHA: $SOURCE_SHA[[:space:]]*$" "$RUNNER_TEMP/pin-$pin.log"
+          }
+          verify_source "$ARTIFACT_RUN_ID"
+          if [[ "$ARM64_RUN_ID" != "$ARTIFACT_RUN_ID" ]]; then
+            verify_source "$ARM64_RUN_ID"
+          fi
       - name: Download Windows artifact
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
