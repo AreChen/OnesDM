@@ -144,7 +144,12 @@ jobs:
             git diff --exit-code "$run_sha" "$GITHUB_SHA" -- .github/workflows/ ':(exclude).github/workflows/release.yml'
             pin=$(gh api "$api/jobs?per_page=100" --jq '.jobs[] | select(.name == "Pin build source" and .conclusion == "success") | .id')
             [[ "$pin" =~ ^[0-9]+$ ]]
-            gh api "repos/$GH_REPO/actions/jobs/$pin/logs" > "$RUNNER_TEMP/pin-$pin.log"
+            # Checkout logs contain ANSI formatting. Save the raw log to a
+            # file for matching without rendering any of it in the terminal.
+            curl --fail --silent --show-error --location --proto '=https' --retry 3 \
+              -H "Authorization: Bearer $GH_TOKEN" \
+              "$GITHUB_API_URL/repos/$GH_REPO/actions/jobs/$pin/logs" \
+              --output "$RUNNER_TEMP/pin-$pin.log"
             grep -Eq "^[0-9TZ:.-]+[[:space:]]+SOURCE_SHA: $SOURCE_SHA[[:space:]]*$" "$RUNNER_TEMP/pin-$pin.log"
           }
           verify_source "$ARTIFACT_RUN_ID"
