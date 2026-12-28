@@ -3,6 +3,10 @@ name: Windows installer build
 on:
   workflow_dispatch:
   workflow_call:
+    inputs:
+      source_sha:
+        type: string
+        required: true
   push:
     tags-ignore:
       - 'desktop-v*'
@@ -22,6 +26,7 @@ jobs:
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
+          ref: ${{ inputs.source_sha || github.sha }}
           persist-credentials: false
       - name: Install cross-compilation tools
         run: |
@@ -49,6 +54,7 @@ jobs:
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
+          ref: ${{ inputs.source_sha || github.sha }}
           persist-credentials: false
       - name: Install Rust and packaging tools
         shell: pwsh
@@ -90,6 +96,9 @@ jobs:
       - name: Run workspace tests
         shell: pwsh
         working-directory: desktop
+        env:
+          # Avoid contention between timing-sensitive local server fixtures.
+          RUST_TEST_THREADS: '2'
         run: |
           cargo +1.101.0 test --locked --workspace
           if ($LASTEXITCODE -ne 0) { throw 'Workspace tests failed.' }

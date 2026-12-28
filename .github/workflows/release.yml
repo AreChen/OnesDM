@@ -38,32 +38,66 @@ env:
   RELEASE_TAG: ${{ inputs.release_tag || (startsWith(github.ref, 'refs/tags/desktop-v') && github.ref_name) || '' }}
 
 jobs:
+  source:
+    name: Pin build source
+    runs-on: ubuntu-24.04
+    outputs:
+      sha: ${{ steps.source.outputs.commit }}
+    steps:
+      - name: Check desktop tag
+        if: ${{ env.RELEASE_TAG != '' }}
+        run: |
+          [[ "$RELEASE_TAG" =~ ^desktop-v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+      # A manual rebuild can use newer workflow definitions on main, but
+      # every package must be built from the same immutable tag commit.
+      - id: source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ inputs.release_tag && format('refs/tags/{0}', inputs.release_tag) || github.sha }}
+          persist-credentials: false
+      - name: Verify source commit
+        env:
+          SOURCE_SHA: ${{ steps.source.outputs.commit }}
+        run: |
+          [[ "$SOURCE_SHA" =~ ^[a-f0-9]{40}$ && "$SOURCE_SHA" == "$(git rev-parse HEAD)" ]]
+
   windows:
+    needs: source
     if: ${{ !inputs.artifact_run_id }}
     uses: ./.github/workflows/windows-installer.yml
+    with:
+      source_sha: ${{ needs.source.outputs.sha }}
     secrets: inherit
 
   macos:
+    needs: source
     if: ${{ !inputs.artifact_run_id }}
     uses: ./.github/workflows/macos-build.yml
+    with:
+      source_sha: ${{ needs.source.outputs.sha }}
     secrets: inherit
 
   linux:
+    needs: source
     if: ${{ !inputs.artifact_run_id }}
     uses: ./.github/workflows/linux-build.yml
+    with:
+      source_sha: ${{ needs.source.outputs.sha }}
 
   extension:
+    needs: source
     name: Package companion extension
     if: ${{ !inputs.artifact_run_id && !inputs.desktop_only && (inputs.release_tag || startsWith(github.ref, 'refs/tags/desktop-v')) }}
     uses: ./.github/workflows/extension-build.yml
     with:
       release_tag: ${{ inputs.release_tag || github.ref_name }}
+      source_sha: ${{ needs.source.outputs.sha }}
 
   publish:
     name: Publish GitHub release
-    needs: [windows, macos, linux, extension]
+    needs: [source, windows, macos, linux, extension]
     if: >-
-      ${{ !cancelled() && (inputs.release_tag || startsWith(github.ref, 'refs/tags/desktop-v')) &&
+      ${{ !cancelled() && needs.source.result == 'success' && (inputs.release_tag || startsWith(github.ref, 'refs/tags/desktop-v')) &&
         (inputs.artifact_run_id ||
         (needs.windows.result == 'success' && needs.macos.result == 'success' &&
         needs.linux.result == 'success' && (inputs.desktop_only || needs.extension.result == 'success'))) }}
@@ -74,23 +108,27 @@ jobs:
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
-          ref: ${{ env.RELEASE_TAG }}
+          ref: refs/tags/${{ env.RELEASE_TAG }}
           persist-credentials: false
       - name: Validate artifact provenance
         env:
           GH_TOKEN: ${{ github.token }}
+          SOURCE_SHA: ${{ needs.source.outputs.sha }}
           ARTIFACT_RUN_ID: ${{ inputs.artifact_run_id || github.run_id }}
           ARM64_RUN_ID: ${{ inputs.macos_arm64_run_id || inputs.artifact_run_id || github.run_id }}
         run: |
           set -euo pipefail
           [[ "$RELEASE_TAG" =~ ^desktop-v[0-9]+\.[0-9]+\.[0-9]+$ ]]
           [[ "$ARTIFACT_RUN_ID" =~ ^[0-9]+$ && "$ARM64_RUN_ID" =~ ^[0-9]+$ ]]
-          run_sha=$(gh api "repos/$GH_REPO/actions/runs/$ARTIFACT_RUN_ID" --jq '.head_sha')
-          [[ "$run_sha" == "$(git rev-parse HEAD)" ]]
-          if [[ "$ARM64_RUN_ID" != "$ARTIFACT_RUN_ID" ]]; then
-            arm64_sha=$(gh api "repos/$GH_REPO/actions/runs/$ARM64_RUN_ID" --jq '.head_sha')
-            [[ "$arm64_sha" == "$run_sha" ]]
-          fi
+          [[ "$SOURCE_SHA" == "$(git rev-parse HEAD)" ]]
+          # Jobs in this run checked out SOURCE_SHA. Reused artifacts must
+          # independently prove that their run was on that exact commit.
+          for id in "$ARTIFACT_RUN_ID" "$ARM64_RUN_ID"; do
+            if [[ "$id" != "$GITHUB_RUN_ID" ]]; then
+              run_sha=$(gh api "repos/$GH_REPO/actions/runs/$id" --jq '.head_sha')
+              [[ "$run_sha" == "$SOURCE_SHA" ]]
+            fi
+          done
       - name: Download Windows artifact
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:

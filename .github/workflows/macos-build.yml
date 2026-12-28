@@ -3,6 +3,10 @@ name: macOS build
 on:
   workflow_dispatch:
   workflow_call:
+    inputs:
+      source_sha:
+        type: string
+        required: true
   push:
     tags-ignore:
       - 'desktop-v*'
@@ -41,11 +45,27 @@ jobs:
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
+          ref: ${{ inputs.source_sha || github.sha }}
           persist-credentials: false
-      - name: Install build tools
-        run: brew install gnupg nasm cargo-about
       - name: Install Rust
         run: rustup toolchain install "$RUST_VERSION" --profile minimal --target "${{ matrix.target }}"
+      - name: Install build tools
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+          HOMEBREW_NO_INSTALL_UPGRADE: '1'
+          HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: '1'
+        run: |
+          set -euo pipefail
+          # Upgrading a preinstalled GPG or pulling in Homebrew Rust can
+          # trigger hours of source builds on Intel runners.
+          if ! command -v gpg >/dev/null; then brew install gnupg; fi
+          if [[ "$(uname -m)" == x86_64 ]]; then
+            brew install nasm
+            echo "$(brew --prefix nasm)/bin" >> "$GITHUB_PATH"
+          fi
+          cargo +"$RUST_VERSION" install cargo-about --version 0.9.3 --features cli --locked \
+            --root "$RUNNER_TEMP/ndm-packaging-tools"
+          echo "$RUNNER_TEMP/ndm-packaging-tools/bin" >> "$GITHUB_PATH"
       - name: Build verified media tools
         env:
           NDM_BUILD_JOBS: 3
