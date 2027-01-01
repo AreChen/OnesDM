@@ -54,7 +54,7 @@ Open **Page resources** to check the files and playlists a player declares, even
 
 OnesDM copies the original streams without recording playback or re-encoding. The local merger tries MP4 first and can use MKV if necessary. DRM-protected tracks are unsupported.
 
-If a page plugin reports **Verification required**, choose **Open page** in the progress window. Complete any steps the site shows. Use **Retry** to try the original task again. A site may provide no separate verification page. Signing in to the browser does not sign in the plugin.
+If a page plugin reports **Verification required**, choose **Open page** in the progress window. Complete any steps the site shows, then send the page again to refresh its browser cookies. A site may provide no separate verification page. When you explicitly send a page to the installed Media Downloader (yt-dlp), the extension includes cookies scoped to that site and the browser User-Agent in the task. YouTube pages can also include Google account-domain cookies. OnesDM stores the task encrypted for pause and retry; the extension does not create a separate persistent cookie cache. The plugin uses a temporary domain-scoped cookie file and removes it after the transfer. A site may still reject the plugin request.
 
 The extension offers **Send page to a plugin** when the desktop reports
 a compatible installed engine. This sends the page URL to the selected
@@ -101,7 +101,7 @@ macOS 或 Linux 若要继续使用旧扩展，可复制扩展 ID，粘贴到 **O
 
 合并时保留原始画面和声音，不录屏、不转码。本地合并优先保存为 MP4，必要时使用 MKV。不支持受 DRM 保护的轨道。
 
-如果进度窗口显示 **需要验证**，点 **打开原网页** 查看网站提示，完成网站要求的步骤后可以点 **重试**。网站可能没有提供单独的验证页。在浏览器里登录不会让网页解析插件自动登录。
+如果进度窗口显示 **需要验证**，点 **打开原网页** 查看网站提示，完成后再次从扩展发送本页，以获取最新 Cookie。网站可能没有提供单独的验证页。明确点击“用流媒体下载插件解析本页”时，扩展会把对应网站的 Cookie 和浏览器 User-Agent 附在这条任务上；YouTube 页面也可附带 Google 账号域名的 Cookie。桌面端加密保存任务信息以便暂停和重试，扩展不会另建长期 Cookie 缓存。插件使用临时、按域名限定的 Cookie 文件，任务结束后删除。网站仍可能拒绝插件请求。
 
 桌面端发现适用于当前网页的已安装引擎时，扩展会提供用该插件解析本页的入口。
 点击后才会把网页链接交给所选插件。播放器旁的小胶囊在鼠标悬停或键盘聚焦时显示。

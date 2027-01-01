@@ -84,6 +84,7 @@ mod tests {
             id: "yt-dlp".into(),
             values: Default::default(),
             selection: None,
+            browser_cookies: Vec::new(),
         });
         assert_eq!(display_name(&item).as_deref(), Some("www.youtube.com"));
         item.engine_title = Some("测试视频".into());

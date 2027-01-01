@@ -269,15 +269,68 @@ async function browserContext(tabId, config, refresh) {
   return context;
 }
 
+async function pageAuthentication(url) {
+  const host = new URL(url).hostname.toLowerCase();
+  const youtube = host === 'youtube.com' || host.endsWith('.youtube.com') || host === 'youtu.be';
+  const domains = youtube ? ['youtube.com', 'google.com'] : [host];
+  const queries = [{url}, ...domains.map(domain => ({domain}))];
+  const cookies = new Map();
+  let bytes = 0;
+  for (const query of queries) {
+    let entries;
+    try { entries = await chrome.cookies.getAll(query); } catch { continue; }
+    if (!Array.isArray(entries)) continue;
+    for (const entry of entries) {
+      const domain = typeof entry?.domain === 'string' ? entry.domain.toLowerCase() : '';
+      const bare = domain.replace(/^\./, '');
+      const sameSite = host === bare || host.endsWith(`.${bare}`);
+      if (!sameSite && !(youtube && (bare === 'youtube.com' || bare === 'google.com'))) continue;
+      if (!/^[a-z0-9.-]+$/.test(bare) || bare.startsWith('.') || bare.includes('..')
+          || typeof entry.name !== 'string' || !/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(entry.name)
+          || typeof entry.value !== 'string' || /[\x00-\x1f\x7f]/.test(entry.value)) continue;
+      const path = typeof entry.path === 'string' ? entry.path : '/';
+      if (!path.startsWith('/') || /[\x00-\x1f\x7f]/.test(path)) continue;
+      const key = `${domain}|${path}|${entry.name}`;
+      if (cookies.has(key)) continue;
+      const size = domain.length + path.length + entry.name.length + entry.value.length;
+      bytes += size;
+      if (size > 9000 || bytes > 262144 || cookies.size >= 512) return null;
+      cookies.set(key, {
+        name: entry.name, value: entry.value, domain, path,
+        secure: entry.secure === true, host_only: entry.hostOnly === true,
+        http_only: entry.httpOnly === true,
+        expires: Number.isFinite(entry.expirationDate) ? Math.floor(entry.expirationDate) : null,
+      });
+    }
+  }
+  const headers = {};
+  const agent = globalThis.navigator?.userAgent;
+  if (typeof agent === 'string' && agent.length <= 1024 && /^[\x20-\x7e]+$/.test(agent)) {
+    headers['user-agent'] = agent;
+  }
+  return {headers, cookies: [...cookies.values()]};
+}
+
 async function sendPage(tabId, id, config) {
   const cached = pageContexts.get(tabId);
   const selection = cached?.context.pages.find(page => page.id === id);
   if (!selection || config.backend !== 'next') return {ok: false, error: 'plugin_unavailable'};
   const tab = await chrome.tabs.get(tabId).catch(() => null);
   const url = reliablePage(tab?.url);
-  if (!url || url !== cached.url || pageContexts.get(tabId) !== cached
+  if (!url || tab.incognito || url !== cached.url || pageContexts.get(tabId) !== cached
       || !allowResource({url, pageUrl: url}, config)) return {ok: false, error: 'media_unavailable'};
-  const ok = await handoff.send({url, source_url: url, plugin: selection.plugin});
+  // Only the official page engine receives authentication for the page the user chose.
+  const authentication = selection.plugin === 'yt-dlp'
+    ? await pageAuthentication(url) : {headers: {}, cookies: []};
+  if (authentication === null) return {ok: false, error: 'unsupported_request'};
+  const current = await chrome.tabs.get(tabId).catch(() => null);
+  if (reliablePage(current?.url) !== url || current.incognito || pageContexts.get(tabId) !== cached) {
+    return {ok: false, error: 'media_unavailable'};
+  }
+  const task = {url, source_url: url, plugin: selection.plugin};
+  if (Object.keys(authentication.headers).length) task.headers = authentication.headers;
+  if (authentication.cookies.length) task.cookies = authentication.cookies;
+  const ok = await handoff.send(task);
   return {ok, error: ok ? undefined : 'manager_unavailable'};
 }
 

@@ -203,6 +203,10 @@ pub enum DownloadFailure {
     TunEgressUnavailable,
     Filesystem,
     PluginAuthentication,
+    PluginSource,
+    PluginUnsupportedFormat,
+    PluginOptions,
+    PluginPostProcessing,
     DownloadFailed,
 }
 
@@ -220,6 +224,10 @@ impl DownloadFailure {
             Error::InvalidProxy => Self::InvalidProxy,
             Error::Io(_) => Self::Filesystem,
             Error::PluginAuthentication => Self::PluginAuthentication,
+            Error::PluginSource => Self::PluginSource,
+            Error::PluginUnsupported => Self::PluginUnsupportedFormat,
+            Error::PluginOptions => Self::PluginOptions,
+            Error::PluginPostProcessing => Self::PluginPostProcessing,
             _ => Self::DownloadFailed,
         }
     }
@@ -233,6 +241,10 @@ impl DownloadFailure {
             "network error" | "download plugin network error" => Self::Network,
             "file or operating system error" => Self::Filesystem,
             "download plugin authentication failed" => Self::PluginAuthentication,
+            "download plugin does not support this source" => Self::PluginSource,
+            "plugin_unsupported_format" => Self::PluginUnsupportedFormat,
+            "plugin_options_invalid" => Self::PluginOptions,
+            "plugin_postprocessing_failed" => Self::PluginPostProcessing,
             _ => Self::DownloadFailed,
         }
     }
@@ -250,6 +262,10 @@ impl DownloadFailure {
             Self::InvalidProxy => "proxy configuration is invalid",
             Self::Filesystem => "file or operating system error",
             Self::PluginAuthentication => "download plugin authentication failed",
+            Self::PluginSource => "download plugin does not support this source",
+            Self::PluginUnsupportedFormat => "no supported download format available",
+            Self::PluginOptions => "invalid plugin options",
+            Self::PluginPostProcessing => "plugin post-processing failed",
             Self::DownloadFailed => "download failed",
         }
     }
@@ -277,6 +293,36 @@ pub fn validate_user_agent(value: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plugin_failures_keep_their_diagnostic_code_after_storage() {
+        for (error, stored, code) in [
+            (
+                Error::PluginSource,
+                "download plugin does not support this source",
+                "plugin_source",
+            ),
+            (
+                Error::PluginUnsupported,
+                "plugin_unsupported_format",
+                "plugin_unsupported_format",
+            ),
+            (
+                Error::PluginOptions,
+                "plugin_options_invalid",
+                "plugin_options",
+            ),
+            (
+                Error::PluginPostProcessing,
+                "plugin_postprocessing_failed",
+                "plugin_post_processing",
+            ),
+        ] {
+            let failure = DownloadFailure::from_stored_reason(stored);
+            assert_eq!(DownloadFailure::from_error(&error), failure);
+            assert_eq!(serde_json::to_value(failure).unwrap(), code);
+        }
+    }
 
     #[test]
     fn stored_plugin_authentication_has_a_distinct_public_code() {

@@ -338,6 +338,7 @@ async fn inspects_selected_outputs_and_restarts_sharing_without_touching_files()
                     revision: listing.revision,
                     file_ids: vec![0],
                 }),
+                browser_cookies: Vec::new(),
             }),
             TaskPolicy::default(),
         )])
@@ -443,6 +444,7 @@ async fn schedules_installed_engines_with_global_batch_and_plugin_limits() {
                 id: id.to_owned(),
                 values: options.as_object().unwrap().clone(),
                 selection: None,
+                browser_cookies: Vec::new(),
             }),
             TaskPolicy {
                 batch,

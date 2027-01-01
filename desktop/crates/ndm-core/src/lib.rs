@@ -61,8 +61,8 @@ pub use instance::{
 #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 pub use instance::{request_desktop_shutdown, wait_for_desktop_ready, wake_desktop};
 pub use model::{
-    BatchLimit, DownloadLimits, NewTask, PluginOptions, Task, TaskId, TaskOptions, TaskPolicy,
-    TaskState,
+    BatchLimit, BrowserCookie, DownloadLimits, NewTask, PluginOptions, Task, TaskId, TaskOptions,
+    TaskPolicy, TaskState,
 };
 pub use ndm_plugin_sdk::PeerStats;
 pub use scheduler::{Scheduler, SchedulerEvent, SchedulerOptions, SharingStatus};
@@ -156,6 +156,8 @@ pub enum Error {
     PluginNetwork,
     #[error("download engine plugin does not support this source")]
     PluginSource,
+    #[error("download engine plugin has no supported format")]
+    PluginUnsupported,
     #[error("download engine plugin could not save files")]
     PluginStorage,
     #[error("download engine plugin settings are invalid")]

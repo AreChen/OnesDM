@@ -606,6 +606,7 @@ impl PluginRegistry {
                     id: plugin.manifest.id,
                     values,
                     selection: None,
+                    browser_cookies: Vec::new(),
                 })))
             }
             None if values.is_empty() => Ok(None),

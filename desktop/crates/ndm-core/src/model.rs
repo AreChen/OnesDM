@@ -27,6 +27,25 @@ pub struct PluginOptions {
     pub values: serde_json::Map<String, serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selection: Option<ndm_plugin_sdk::SourceSelection>,
+    /// Browser-provided credentials are encrypted with task options and only sent to the selected engine.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub browser_cookies: Vec<BrowserCookie>,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BrowserCookie {
+    pub name: String,
+    pub value: String,
+    pub domain: String,
+    pub path: String,
+    #[serde(default)]
+    pub secure: bool,
+    #[serde(default)]
+    pub host_only: bool,
+    #[serde(default)]
+    pub http_only: bool,
+    pub expires: Option<u64>,
 }
 
 impl fmt::Debug for PluginOptions {

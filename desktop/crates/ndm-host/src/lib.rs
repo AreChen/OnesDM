@@ -118,7 +118,63 @@ struct BrowserTask {
     media_type: Option<String>,
     #[serde(default)]
     headers: BTreeMap<String, String>,
+    #[serde(default)]
+    cookies: Vec<ndm_core::BrowserCookie>,
     plugin: Option<String>,
+}
+
+fn browser_cookie_domain(page: &Url, cookie: &ndm_core::BrowserCookie) -> bool {
+    let Some(host) = page.host_str() else {
+        return false;
+    };
+    let domain = cookie.domain.trim_start_matches('.');
+    if domain.is_empty()
+        || cookie.domain.starts_with("..")
+        || domain.len() > 253
+        || !domain
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-'))
+        || domain.contains("..")
+        || domain.starts_with('-')
+        || domain.ends_with(['.', '-'])
+    {
+        return false;
+    }
+    let host = host.to_ascii_lowercase();
+    let domain = domain.to_ascii_lowercase();
+    if !domain.contains('.') && domain != host {
+        return false;
+    }
+    let same_site = host == domain || host.ends_with(&format!(".{domain}"));
+    let youtube = host == "youtube.com" || host.ends_with(".youtube.com") || host == "youtu.be";
+    same_site || youtube && (domain == "youtube.com" || domain == "google.com")
+}
+
+fn valid_browser_cookies(page: &Url, cookies: &[ndm_core::BrowserCookie]) -> bool {
+    if cookies.len() > 512 {
+        return false;
+    }
+    let mut bytes = 0_usize;
+    for cookie in cookies {
+        bytes += cookie.name.len() + cookie.value.len() + cookie.domain.len() + cookie.path.len();
+        if bytes > 262_144
+            || cookie.name.is_empty()
+            || cookie.name.len() > 256
+            || !cookie
+                .name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+            || cookie.value.len() > 8192
+            || cookie.value.chars().any(char::is_control)
+            || cookie.path.len() > 1024
+            || !cookie.path.starts_with('/')
+            || cookie.path.chars().any(char::is_control)
+            || !browser_cookie_domain(page, cookie)
+        {
+            return false;
+        }
+    }
+    true
 }
 
 fn web_url(value: &str) -> Option<Url> {
@@ -368,6 +424,7 @@ impl Host {
                     Err(_) => return json!({"ok":false,"error":"prepare_failed"}),
                 };
                 let requested_plugin = task.plugin.clone();
+                let browser_cookies = task.cookies.clone();
                 let Some((task, mut options)) = task.validate(destination) else {
                     return json!({"ok":false,"error":"invalid_request"});
                 };
@@ -382,10 +439,25 @@ impl Host {
                         None => self.browser_page_options(&task.url, plugin),
                         _ => None,
                     };
-                    let Some(selected) = selected else {
+                    let Some(mut selected) = selected else {
                         return json!({"ok":false,"error":"plugin_unavailable"});
                     };
+                    let Some(page) = web_url(&task.url) else {
+                        return json!({"ok":false,"error":"invalid_request"});
+                    };
+                    if !valid_browser_cookies(&page, &browser_cookies)
+                        || (!browser_cookies.is_empty() && task.headers.contains_key("cookie"))
+                    {
+                        return json!({"ok":false,"error":"invalid_request"});
+                    }
+                    if let TaskOptions::Plugin(ref mut options) = selected
+                        && !browser_cookies.is_empty()
+                    {
+                        options.browser_cookies = browser_cookies;
+                    }
                     options = selected;
+                } else if !browser_cookies.is_empty() {
+                    return json!({"ok":false,"error":"invalid_request"});
                 } else if let Some(TaskOptions::Plugin(original)) = &original_options
                     && options == TaskOptions::Auto
                 {

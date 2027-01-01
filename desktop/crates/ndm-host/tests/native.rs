@@ -79,6 +79,11 @@ fn install_page_fixture(profile: &std::path::Path) {
             "engine": engine, "engine_protocol": 1, "limits": {"active_tasks": 1},
             "inputs": [{"schemes":["https"],"hosts":["video.test"]}],
             "manual_inputs": [{"schemes":["http"],"hosts":["media.test"]}],
+            "options": [{"key":"subtitles","kind":"choice","label":{"en":"Subtitles"},
+                "default":"off","choices":[
+                    {"value":"off","label":{"en":"Off"}},
+                    {"value":"manual","label":{"en":"Uploaded"}}
+                ]}],
             "capabilities": {"browser_page": true}
         }),
     )
@@ -87,6 +92,37 @@ fn install_page_fixture(profile: &std::path::Path) {
     archive.write_all(b"fixture").unwrap();
     archive.finish().unwrap();
     PluginRegistry::new(profile).import(&package).unwrap();
+}
+
+#[test]
+fn browser_tasks_keep_the_preferences_saved_at_handoff() {
+    let directory = tempfile::tempdir().unwrap();
+    let profile = directory.path();
+    let store = Arc::new(Store::open(&profile.join("tasks.db")).unwrap());
+    install_page_fixture(profile);
+    let registry = PluginRegistry::new(profile);
+    let plugin = registry.get("page-fixture").unwrap().unwrap();
+    let host = Host::new(store.clone(), profile.join("downloads"));
+    let prepare = |id: TaskId| {
+        let reply = host.handle(json!({"type":"prepare","id":id,"task":{
+            "url":"https://video.test/watch","plugin":"page-fixture"
+        }}));
+        assert_eq!(reply["state"], "prepared");
+        let TaskOptions::Plugin(options) = store.get(id).unwrap().unwrap().options else {
+            panic!("expected a page plugin");
+        };
+        options.values["subtitles"].clone()
+    };
+    let initial = TaskId::new_v4();
+    assert_eq!(prepare(initial), "off");
+    registry
+        .save_option_defaults(
+            &plugin,
+            serde_json::Map::from_iter([("subtitles".into(), "manual".into())]),
+        )
+        .unwrap();
+    assert_eq!(prepare(initial), "off");
+    assert_eq!(prepare(TaskId::new_v4()), "manual");
 }
 
 #[test]
@@ -108,11 +144,16 @@ fn browser_context_exposes_versions_and_requires_an_eligible_page_engine() {
         }])
     );
     let id = TaskId::new_v4();
-    let handoff = json!({"type":"prepare","id":id,"task":{"url":page,"plugin":"page-fixture"}});
+    let handoff = json!({"type":"prepare","id":id,"task":{
+        "url":page,"plugin":"page-fixture",
+        "headers":{"cookie":"session=fixture","user-agent":"Browser fixture"}
+    }});
     assert_eq!(host.handle(handoff.clone())["state"], "prepared");
     assert_eq!(host.handle(handoff)["state"], "prepared");
+    let task = store.get(id).unwrap().unwrap();
+    assert_eq!(task.request.headers["cookie"], "session=fixture");
     assert!(matches!(
-        store.get(id).unwrap().unwrap().options,
+        task.options,
         TaskOptions::Plugin(options) if options.id == "page-fixture"
     ));
     let other = "http://example.test/watch";
@@ -121,6 +162,43 @@ fn browser_context_exposes_versions_and_requires_an_eligible_page_engine() {
         false
     );
     assert_eq!(host.handle(json!({"type":"prepare","id":TaskId::new_v4(),"task":{"url":other,"plugin":"page-fixture"}}))["error"], "plugin_unavailable");
+}
+
+#[test]
+fn browser_page_cookies_keep_their_domain_and_reject_unrelated_credentials() {
+    let directory = tempfile::tempdir().unwrap();
+    let profile = directory.path();
+    let store = Arc::new(Store::open(&profile.join("tasks.db")).unwrap());
+    install_page_fixture(profile);
+    let host = Host::new(store.clone(), profile.join("downloads"));
+    let cookie = json!({"name":"session","value":"fixture","domain":".video.test",
+        "path":"/","secure":true,"host_only":false,"http_only":true,"expires":null});
+    let id = TaskId::new_v4();
+    let task = json!({"url":"https://video.test/watch","plugin":"page-fixture",
+        "cookies":[cookie],"headers":{"user-agent":"Browser fixture"}});
+    assert_eq!(
+        host.handle(json!({"type":"prepare","id":id,"task":task}))["ok"],
+        true
+    );
+    let stored = store.get(id).unwrap().unwrap();
+    let TaskOptions::Plugin(options) = stored.options else {
+        panic!("expected a plugin task");
+    };
+    assert_eq!(options.browser_cookies.len(), 1);
+    assert_eq!(options.browser_cookies[0].domain, ".video.test");
+
+    let mut invalid = task.clone();
+    invalid["cookies"][0]["domain"] = ".unrelated.test".into();
+    assert_eq!(
+        host.handle(json!({"type":"prepare","id":TaskId::new_v4(),"task":invalid}))["error"],
+        "invalid_request"
+    );
+    let mut invalid = task;
+    invalid["headers"]["cookie"] = "session=fixture".into();
+    assert_eq!(
+        host.handle(json!({"type":"prepare","id":TaskId::new_v4(),"task":invalid}))["error"],
+        "invalid_request"
+    );
 }
 
 #[test]

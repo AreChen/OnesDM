@@ -70,8 +70,12 @@ pub(crate) fn description(code: &str, language: Language) -> &str {
             "download plugin storage error",
         ),
         "download plugin authentication failed" => language.text(
-            "网站要求登录或验证，未提供单独的验证链接。可打开原网页查看提示，或在扩展中查找媒体。",
-            "Sign-in or verification required. No verification link was provided. Check the page or look for media in the extension.",
+            "网站要求登录或验证。请打开原网页完成验证，再从扩展重新发送本页。",
+            "Sign-in or verification required. Open the original page, complete the check, then send it again from the extension.",
+        ),
+        "plugin_unsupported_format" => language.text(
+            "插件未找到可下载的格式。请检查可选画质和文件格式。",
+            "No downloadable format found. Check the available quality and file formats.",
         ),
         "download plugin does not support this source" => language.text(
             "下载插件不支持此链接或文件。",
@@ -105,6 +109,7 @@ mod tests {
                 id: "page".into(),
                 values: Default::default(),
                 selection: None,
+                browser_cookies: Vec::new(),
             }),
             state: TaskState::Failed,
             engine_title: None,

@@ -4,14 +4,15 @@ const vm = require('node:vm');
 const fs = require('node:fs');
 
 function setup(type, config={}, options={}) {
-  const listeners={}, prepared=[],localWrites=[],windowCalls=[],nativeCalls=[];const openWindows=[];
+  const listeners={}, prepared=[],localWrites=[],windowCalls=[],nativeCalls=[],cookieReads=[];const openWindows=[];
   let pauseTab=false,releaseTab;
   const storage={get:async key=>key===null?{}:{...key,backend:'next',...config},set:async value=>localWrites.push(value),remove:async()=>{}};
   const session=options.session && {setAccessLevel:async value=>{options.session.access=value.accessLevel;},get:async key=>{await options.restoreGate;return structuredClone({[key]:options.session[key]});},set:async value=>{options.session.writes=(options.session.writes || 0)+1;Object.assign(options.session,structuredClone(value));}};
   const chrome={
     storage:{local:storage,session}, downloads:{onCreated:{addListener(){}},download:options.download},
+    cookies:{getAll:async query=>{cookieReads.push(query);return typeof options.cookies === 'function' ? options.cookies(query) : (options.cookies || []);}},
     webRequest:{onBeforeSendHeaders:{addListener:f=>listeners.headers=f},onHeadersReceived:{addListener:f=>listeners.media=f}},
-    tabs:{sendMessage:options.sendMessage,onUpdated:{addListener:fn=>listeners.navigation=fn},onRemoved:{addListener:fn=>listeners.removed=fn},get:async id=>{if(pauseTab)await new Promise(resolve=>releaseTab=resolve);return {url:`https://page.test/${id}`};}},
+    tabs:{sendMessage:options.sendMessage,onUpdated:{addListener:fn=>listeners.navigation=fn},onRemoved:{addListener:fn=>listeners.removed=fn},get:async id=>{if(pauseTab)await new Promise(resolve=>releaseTab=resolve);return {url:options.tabUrl || `https://page.test/${id}`,incognito:options.incognito === true};}},
     windows:{getAll:async()=>openWindows,create:async options=>{windowCalls.push(options);const window={id:10,tabs:[{url:options.url}]};openWindows.push(window);return window;},update:async(id,options)=>windowCalls.push({id,...options})},
     runtime:{id:'extension',getURL:path=>'chrome-extension://extension/'+path,onInstalled:{addListener(){}},onMessage:{addListener:f=>listeners.message=f},sendNativeMessage:async (_host,msg)=>{
       nativeCalls.push(msg);
@@ -20,11 +21,11 @@ function setup(type, config={}, options={}) {
       return {ok:true,state:msg.type==='prepare'?'prepared':'queued'};
     }}, alarms:{create(){},onAlarm:{addListener(){}}},
   };
-  const ctx={chrome,URL,Date:options.now ? class extends Date {static now(){return options.now();}} : Date,crypto:{randomUUID:()=> '00000000-0000-4000-8000-000000000001'},setTimeout,clearTimeout,console,
+  const ctx={chrome,URL,navigator:{userAgent:'Browser fixture'},Date:options.now ? class extends Date {static now(){return options.now();}} : Date,crypto:{randomUUID:()=> '00000000-0000-4000-8000-000000000001'},setTimeout,clearTimeout,console,
     importScripts(...files){for(const file of files)vm.runInContext(fs.readFileSync('extension/'+file,'utf8'),ctx)}};
   vm.createContext(ctx); vm.runInContext(fs.readFileSync('extension/background.js','utf8'),ctx);
   const send=(message,sender={id:'extension',url:'chrome-extension://extension/popup.html'})=>new Promise(resolve=>listeners.message(message,sender,resolve));
-  return {prepared,localWrites,windowCalls,nativeCalls,send,pauseTab:()=>pauseTab=true,releaseTab:()=>releaseTab(),navigate:()=>listeners.navigation(1,{status:'loading'}),remove:()=>listeners.removed(1),observe:async (tabId,requestId,cookie,extra={})=>{
+  return {prepared,localWrites,windowCalls,nativeCalls,cookieReads,send,pauseTab:()=>pauseTab=true,releaseTab:()=>releaseTab(),navigate:()=>listeners.navigation(1,{status:'loading'}),remove:()=>listeners.removed(1),observe:async (tabId,requestId,cookie,extra={})=>{
     await vm.runInContext('captureReady',ctx);
     const url=extra.url || 'https://video.test/playlist?id=42';
     listeners.headers({requestId,tabId,url,frameId:extra.frameId??0,documentId:extra.requestDocumentId??extra.documentId,method:'GET',requestHeaders:[{name:'Cookie',value:cookie},...(extra.requestHeaders||[])]});
@@ -215,6 +216,7 @@ test('media detection can find and send a resource while browser download takeov
 
 test('desktop capabilities offer a page action scoped to its original tab',async()=>{
   const t=setup('video/mp4',{},{
+    cookies:[{name:'session',value:'fixture',domain:'.page.test',path:'/'},{name:'media',value:'private',domain:'.page.test',path:'/1'}],
     context:{ok:true,desktop_version:'0.4.3',plugins:[
       {id:'yt-dlp',version:'0.2.0',name:{en:'Media Downloader'},page:true},
       {id:'bittorrent',version:'0.1.1',name:{en:'BitTorrent'},page:false},
@@ -232,9 +234,51 @@ test('desktop capabilities offer a page action scoped to its original tab',async
   assert.equal((await t.send({action:'send',id,tabId:1})).ok,true);
   assert.equal(t.prepared[0].url,'https://page.test/1');
   assert.equal(t.prepared[0].plugin,'yt-dlp');
-  assert.equal(t.prepared[0].headers,undefined);
+  assert.equal(t.prepared[0].headers.cookie,undefined);
+  assert.equal(t.prepared[0].headers['user-agent'],'Browser fixture');
+  assert.deepEqual(Array.from(t.prepared[0].cookies,cookie=>cookie.name),['session','media']);
+  assert.equal(t.cookieReads.length,2);
+  assert.equal(t.cookieReads[0].url,'https://page.test/1');
+  assert.equal(t.cookieReads[1].domain,'page.test');
+  assert.equal(JSON.stringify(t.localWrites).includes('media=private'),false);
   t.navigate();
   assert.equal((await t.send({action:'send',id,tabId:1})).ok,false);
+});
+
+test('page authentication stays out of other engines and private tabs',async()=>{
+  for (const [plugin,incognito] of [['other',false],['yt-dlp',true]]) {
+    const t=setup('video/mp4',{}, {incognito,cookies:[{name:'session',value:'fixture'}],
+      context:{ok:true,plugins:[{id:plugin,page:true}]}});
+    const {pages}=await t.send({action:'context',tabId:1});
+    const result=await t.send({action:'send',id:pages[0].id,tabId:1});
+    assert.equal(result.ok,!incognito);
+    assert.equal(t.cookieReads.length,0);
+    if (!incognito) assert.equal(t.prepared[0].headers,undefined);
+  }
+});
+
+test('oversized page cookies are not sent to the native host',async()=>{
+  const t=setup('video/mp4',{}, {cookies:[{name:'session',value:'x'.repeat(60001),domain:'.page.test',path:'/'}],
+    context:{ok:true,plugins:[{id:'yt-dlp',page:true}]}});
+  const {pages}=await t.send({action:'context',tabId:1});
+  assert.equal((await t.send({action:'send',id:pages[0].id,tabId:1})).ok,false);
+  assert.equal(t.prepared.length,0);
+});
+
+test('YouTube page sends scoped YouTube and Google cookies without forwarding unrelated accounts',async()=>{
+  const cookies=query=>query.domain === 'google.com'
+    ? [{name:'google',value:'fixture',domain:'.google.com',path:'/',httpOnly:true}]
+    : query.domain === 'youtube.com'
+      ? [{name:'youtube',value:'fixture',domain:'.youtube.com',path:'/'}]
+      : [];
+  const t=setup('video/mp4',{}, {cookies,tabUrl:'https://www.youtube.com/watch?v=fixture',
+    context:{ok:true,plugins:[{id:'yt-dlp',page:true}]}});
+  const {pages}=await t.send({action:'context',tabId:1});
+  assert.equal((await t.send({action:'send',id:pages[0].id,tabId:1})).ok,true);
+  assert.deepEqual(t.cookieReads.map(query=>query.domain || 'page'),['page','youtube.com','google.com']);
+  assert.deepEqual(Array.from(t.prepared[0].cookies,cookie=>cookie.domain),['.youtube.com','.google.com']);
+  assert.equal(t.prepared[0].cookies[1].http_only,true);
+  assert.equal(t.prepared[0].headers.cookie,undefined);
 });
 
 for (const type of ['application/vnd.apple.mpegurl','application/dash+xml']) test(`small ${type} manifests remain selectable and use the latest capture from the correct tab`,async()=>{

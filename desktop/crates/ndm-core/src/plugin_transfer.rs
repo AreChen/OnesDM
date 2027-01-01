@@ -48,6 +48,7 @@ pub(crate) async fn execute(
                     Error::PluginAuthentication => "download plugin authentication failed",
                     Error::PluginNetwork => "download plugin network error",
                     Error::PluginSource => "download plugin does not support this source",
+                    Error::PluginUnsupported => "plugin_unsupported_format",
                     Error::PluginStorage | Error::Io(_) => "download plugin storage error",
                     Error::PluginOptions => "plugin_options_invalid",
                     Error::PluginPostProcessing => "plugin_postprocessing_failed",
@@ -118,8 +119,9 @@ async fn transfer(
         Err(EngineError::Failed(FailureReason::PostProcessing)) => {
             return Err(Error::PluginPostProcessing);
         }
-        Err(EngineError::Failed(FailureReason::InvalidSource | FailureReason::Unsupported)) => {
-            return Err(Error::PluginSource);
+        Err(EngineError::Failed(FailureReason::InvalidSource)) => return Err(Error::PluginSource),
+        Err(EngineError::Failed(FailureReason::Unsupported)) => {
+            return Err(Error::PluginUnsupported);
         }
         Err(_) => return Err(Error::PluginTransfer),
     };
@@ -219,6 +221,13 @@ pub(crate) fn build_request(
                 .min(limit),
         )
     });
+    let mut values = options.values;
+    if !options.browser_cookies.is_empty() {
+        values.insert(
+            "__onesdm_browser_cookies".to_owned(),
+            serde_json::to_value(options.browser_cookies).map_err(|_| Error::PluginOptions)?,
+        );
+    }
     Ok(DownloadRequest {
         task_id: task.id,
         source,
@@ -226,7 +235,7 @@ pub(crate) fn build_request(
         suggested_filename: task.request.suggested_filename.clone(),
         expected_size: task.request.expected_size,
         download_threads,
-        options: options.values,
+        options: values,
         selection: options.selection,
     })
 }

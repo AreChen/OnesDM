@@ -427,6 +427,7 @@ impl Desktop {
             id: id.clone(),
             values,
             selection,
+            browser_cookies: Vec::new(),
         })))
     }
 
