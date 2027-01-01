@@ -10,7 +10,6 @@ jsonc-parser = { version = "0.35", features = ["cst"] }
 ndm-core = { path = "../ndm-core" }
 ndm-plugin-sdk = { path = "../ndm-plugin-sdk" }
 reqwest.workspace = true
-regex = "1"
 serde.workspace = true
 serde_json.workspace = true
 tempfile = "3"

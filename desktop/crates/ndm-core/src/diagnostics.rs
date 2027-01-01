@@ -202,6 +202,7 @@ pub enum DownloadFailure {
     InvalidProxy,
     TunEgressUnavailable,
     Filesystem,
+    PluginAuthentication,
     DownloadFailed,
 }
 
@@ -213,11 +214,12 @@ impl DownloadFailure {
             Error::ChecksumMismatch => Self::ChecksumMismatch,
             Error::Network(error) if error.is_timeout() => Self::Timeout,
             Error::Network(error) if error.is_connect() => Self::Connection,
-            Error::Network(_) => Self::Network,
+            Error::Network(_) | Error::PluginNetwork => Self::Network,
             Error::InvalidHeader => Self::InvalidHeader,
             Error::TunEgressUnavailable => Self::TunEgressUnavailable,
             Error::InvalidProxy => Self::InvalidProxy,
             Error::Io(_) => Self::Filesystem,
+            Error::PluginAuthentication => Self::PluginAuthentication,
             _ => Self::DownloadFailed,
         }
     }
@@ -228,8 +230,9 @@ impl DownloadFailure {
             "server returned an inconsistent response" => Self::InvalidResponse,
             "download SHA-256 does not match the source" => Self::ChecksumMismatch,
             "TUN direct exit is missing or unsupported" => Self::TunEgressUnavailable,
-            "network error" => Self::Network,
+            "network error" | "download plugin network error" => Self::Network,
             "file or operating system error" => Self::Filesystem,
+            "download plugin authentication failed" => Self::PluginAuthentication,
             _ => Self::DownloadFailed,
         }
     }
@@ -246,6 +249,7 @@ impl DownloadFailure {
             Self::TunEgressUnavailable => "TUN direct exit is missing or unsupported",
             Self::InvalidProxy => "proxy configuration is invalid",
             Self::Filesystem => "file or operating system error",
+            Self::PluginAuthentication => "download plugin authentication failed",
             Self::DownloadFailed => "download failed",
         }
     }
@@ -268,4 +272,26 @@ pub fn validate_user_agent(value: &str) -> Result<()> {
     }
     HeaderValue::from_str(value).map_err(|_| Error::InvalidHeader)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stored_plugin_authentication_has_a_distinct_public_code() {
+        let failure = DownloadFailure::from_error(&Error::PluginAuthentication);
+        assert_eq!(
+            DownloadFailure::from_stored_reason("download plugin authentication failed"),
+            failure
+        );
+        assert_eq!(
+            serde_json::to_value(failure).unwrap(),
+            "plugin_authentication"
+        );
+        assert_eq!(
+            DownloadFailure::from_stored_reason("unknown"),
+            DownloadFailure::DownloadFailed
+        );
+    }
 }

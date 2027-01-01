@@ -814,6 +814,7 @@ impl Store {
         let task = read_task(&tx, id)?.ok_or(Error::NotFound)?;
         if !matches!(task.state, TaskState::Paused | TaskState::Failed)
             || matches!(task.options, TaskOptions::Ftp(_) | TaskOptions::Sftp(_))
+            || matches!(&task.options, TaskOptions::Dash(options) if options.browser_tracks.is_some())
         {
             return Err(Error::InvalidState);
         }

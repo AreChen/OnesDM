@@ -39,13 +39,13 @@ function renderSite() {
 
 async function renderResources() {
   if (!Number.isInteger(tab?.id)) return;
-  const result = await chrome.runtime.sendMessage({action: 'media', tabId: tab.id});
+  const result = await chrome.runtime.sendMessage({action: 'media', tabId: tab.id, scanPage:true});
   const count = result?.items?.length ?? 0;
   $('mediaCount').textContent = new Intl.NumberFormat(language).format(count);
   $('mediaCount').title = text('resourceCount', count);
   const list = $('mediaList');
   list.replaceChildren();
-  const items = (result?.items || []).sort((a, b) => Number(mediaKind(a) === 'image') - Number(mediaKind(b) === 'image'));
+  const items = (result?.items || []).sort((a, b) => mediaPriority(a) - mediaPriority(b));
   list.hidden = !count;
   for (const item of items.slice(0, 3)) {
     const row = document.createElement('div');
@@ -59,10 +59,24 @@ async function renderResources() {
     detail.textContent = mediaFormat(item) + ' · ' + mediaSizeLabel(item, language);
     const button = document.createElement('button');
     button.className = 'quiet';
-    button.textContent = text('download');
+    button.textContent = text(isMediaManifest(item) ? 'downloadStream' : 'download');
     button.onclick = () => sendResource(item.id, button);
     info.append(title, detail);
     row.append(info, button);
+    if (browserSaveable(item)) {
+      const save = document.createElement('button');
+      save.className = 'quiet';
+      save.textContent = text('browserSave');
+      save.onclick = async () => {
+        save.disabled = true;
+        try {
+          const reply = await chrome.runtime.sendMessage({action:'browserSave',tabId:tab.id,id:item.id});
+          notice(text(reply?.ok ? 'browserStarted' : 'browserSaveFailed'), !reply?.ok);
+        } catch { notice(text('browserSaveFailed'), true); }
+        finally { save.disabled = false; }
+      };
+      row.append(save);
+    }
     list.append(row);
   }
 }

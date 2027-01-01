@@ -17,8 +17,8 @@ use axum::{
     routing::get,
 };
 use ndm_core::{
-    DashOptions, Error, NewTask, Scheduler, SchedulerOptions, Store, TaskId, TaskState,
-    download_dash_with_media_tool, inspect_dash,
+    BrowserTracks, DashOptions, Error, NewTask, Scheduler, SchedulerOptions, Store, TaskId,
+    TaskState, download_dash_with_media_tool, inspect_dash,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -127,6 +127,14 @@ async fn serve(
             .body(Body::empty())
             .unwrap();
     }
+    if path == "player" {
+        return Response::builder()
+            .header("Content-Type", "text/html")
+            .body(Body::from(
+                r#"<video><source type="application/dash+xml" src="/entry"></video>"#,
+            ))
+            .unwrap();
+    }
     if path.starts_with("manifests/") && path.ends_with(".mpd") {
         return Response::builder()
             .header("Content-Type", "application/dash+xml")
@@ -167,7 +175,34 @@ async fn serve(
             .body(Body::empty())
             .unwrap();
     }
-    let Ok(mut bytes) = tokio::fs::read(fixture.root.join(name)).await else {
+    if let Some((track, count)) = match name {
+        "video.mp4" => Some((0, 3)),
+        "audio.m4a" => Some((2, 4)),
+        _ => None,
+    } {
+        let mut bytes =
+            std::fs::read(fixture.root.join(format!("init-stream{track}.m4s"))).unwrap();
+        for number in 1..=count {
+            bytes.extend(
+                std::fs::read(
+                    fixture
+                        .root
+                        .join(format!("chunk-stream{track}-{number:05}.m4s")),
+                )
+                .unwrap(),
+            );
+        }
+        if fixture.truncated {
+            bytes.pop();
+        }
+        return Response::new(Body::from(bytes));
+    }
+    let file = if name.ends_with(".ts") {
+        fixture.root.parent().unwrap().join("hls/ts").join(name)
+    } else {
+        fixture.root.join(name)
+    };
+    let Ok(mut bytes) = tokio::fs::read(file).await else {
         return Response::builder()
             .status(StatusCode::NOT_FOUND)
             .body(Body::empty())
@@ -252,6 +287,162 @@ async fn protected_and_live_media_are_reported_explicitly_without_downloading_me
             matches!(result, Err(Error::DashDynamicUnsupported))
         });
         assert_eq!(fixture.segment_requests.load(Ordering::Relaxed), 0);
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires NDM_TEST_FFMPEG_DIR containing the audited media tools"]
+async fn page_with_extensionless_dash_can_be_inspected_and_downloaded_without_plugins() {
+    use ndm_core::media_probe::{self, Inspection, Kind};
+    let fixture = Arc::new(Fixture::new());
+    let base = server(fixture.clone()).await;
+    let page = format!("{base}/player");
+    let inspect = |url| async move {
+        media_probe::inspect(&url, &Default::default(), CancellationToken::new())
+            .await
+            .unwrap()
+    };
+    let Inspection::Page(links) = inspect(page.parse().unwrap()).await else {
+        panic!("missing page")
+    };
+    assert_eq!(links.len(), 1);
+    assert_eq!(links[0].kind, Kind::Dash);
+    let Inspection::Dash(catalog) = inspect(links[0].url.clone()).await else {
+        panic!("missing catalog")
+    };
+    assert!(!catalog.representations.is_empty() && !catalog.audio_tracks.is_empty());
+    assert_eq!(fixture.segment_requests.load(Ordering::Relaxed), 0);
+    let directory = tempfile::tempdir().unwrap();
+    let mut task = request(directory.path(), links[0].url.to_string());
+    task.source_url = Some(page);
+    let output = download_dash_with_media_tool(
+        &task,
+        TaskId::new_v4(),
+        &DashOptions::default(),
+        CancellationToken::new(),
+        &tools(),
+    )
+    .await
+    .unwrap();
+    assert!(output.tracks >= 2);
+    assert_eq!(&std::fs::read(&output.path).unwrap()[4..8], b"ftyp");
+    if let Some(dir) = std::env::var_os("NDM_HLS_VERIFY_OUTPUTS") {
+        std::fs::copy(&output.path, Path::new(&dir).join("page-dash.mp4")).unwrap();
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires NDM_TEST_FFMPEG_DIR containing the audited media tools"]
+async fn selected_browser_tracks_and_segments_become_one_playable_mp4() {
+    let base = server(Arc::new(Fixture::new())).await;
+    let url = |name: &str| format!("{base}/media/{name}");
+    let fragments = |track: usize, count: usize| {
+        std::iter::once(url(&format!("init-stream{track}.m4s")))
+            .chain((1..=count).map(|n| url(&format!("chunk-stream{track}-{n:05}.m4s"))))
+            .collect::<Vec<_>>()
+    };
+    for selection in [
+        BrowserTracks {
+            video: vec![url("video.mp4")],
+            audio: vec![url("audio.m4a")],
+            transport_stream: false,
+        },
+        BrowserTracks {
+            video: vec![url("video.mp4")],
+            audio: vec![url("silence.weba")],
+            transport_stream: false,
+        },
+        BrowserTracks {
+            video: fragments(0, 3),
+            audio: fragments(2, 4),
+            transport_stream: false,
+        },
+        BrowserTracks {
+            video: (0..3).map(|n| url(&format!("seg{n:03}.ts"))).collect(),
+            audio: vec![],
+            transport_stream: true,
+        },
+    ] {
+        let expected_audio = if selection.audio == [url("silence.weba")] {
+            "opus"
+        } else {
+            "aac"
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let result = download_dash_with_media_tool(
+            &request(directory.path(), selection.video[0].clone()),
+            TaskId::new_v4(),
+            &DashOptions {
+                browser_tracks: Some(Box::new(selection)),
+                ..Default::default()
+            },
+            CancellationToken::new(),
+            &tools(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.path, directory.path().join("video.mp4"));
+        let probe = std::process::Command::new(tools().join(if cfg!(windows) {
+            "ffprobe.exe"
+        } else {
+            "ffprobe"
+        }))
+        .args([
+            "-v",
+            "error",
+            "-show_entries",
+            "stream=codec_type,codec_name:format=duration",
+            "-of",
+            "json",
+        ])
+        .arg(&result.path)
+        .output()
+        .unwrap();
+        assert!(probe.status.success());
+        let meta: serde_json::Value = serde_json::from_slice(&probe.stdout).unwrap();
+        let streams = meta["streams"].as_array().unwrap();
+        assert_eq!(streams.len(), 2);
+        assert!(streams.iter().any(|s| s["codec_name"] == "h264"));
+        assert!(streams.iter().any(|s| s["codec_name"] == expected_audio));
+        let duration = meta["format"]["duration"]
+            .as_str()
+            .unwrap()
+            .parse::<f64>()
+            .unwrap();
+        assert!((duration - 3.0).abs() < 0.15);
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires NDM_TEST_FFMPEG_DIR containing the audited media tools"]
+async fn single_file_dash_combines_original_tracks_and_rejects_truncation() {
+    for truncated in [false, true] {
+        let mut fixture = Fixture::new();
+        fixture.truncated = truncated;
+        fixture.manifest = r#"<MPD type="static" mediaPresentationDuration="PT3S"><Period>
+            <BaseURL>../media/</BaseURL>
+            <AdaptationSet mimeType="video/mp4"><Representation><BaseURL>video.mp4</BaseURL>
+            <SegmentBase indexRange="100-149"><Initialization range="0-99"/></SegmentBase></Representation></AdaptationSet>
+            <AdaptationSet mimeType="audio/mp4"><Representation><BaseURL>audio.m4a</BaseURL></Representation></AdaptationSet>
+            </Period></MPD>"#.into();
+        let base = server(Arc::new(fixture)).await;
+        let directory = tempfile::tempdir().unwrap();
+        let result = download_dash_with_media_tool(
+            &request(directory.path(), format!("{base}/entry")),
+            TaskId::new_v4(),
+            &DashOptions::default(),
+            CancellationToken::new(),
+            &tools(),
+        )
+        .await;
+        if truncated {
+            assert!(matches!(result, Err(Error::Dash)));
+            assert!(!directory.path().join("video.mp4").exists());
+        } else {
+            let result = result.unwrap();
+            assert_eq!(result.tracks, 2);
+            assert_eq!(result.path, directory.path().join("video.mp4"));
+        }
     }
 }
 

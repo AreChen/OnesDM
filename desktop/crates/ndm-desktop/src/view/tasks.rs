@@ -75,6 +75,7 @@ impl Desktop {
     ) -> impl IntoElement {
         let id = task.id;
         let state = task.state;
+        let authentication_page = crate::failure::authentication_page(task);
         let sharing = self.scheduler.sharing_status(id);
         let can_share = self.scheduler.can_share(task);
         let name = crate::filenames::display_name(task)
@@ -167,6 +168,9 @@ impl Desktop {
             TaskState::Completed => sharing.map_or(self.text("已完成", "Completed"), |status| {
                 crate::peer_metrics::status(status, language)
             }),
+            TaskState::Failed if authentication_page.is_some() => {
+                self.text("需要验证", "Verification required")
+            }
             TaskState::Failed => self.text("失败", "Failed"),
         };
         let tone = crate::motion::ThemeTone::current(cx);
@@ -341,6 +345,16 @@ impl Desktop {
                                 .bg(style.progress_background()),
                         ),
                 );
+        } else if let Some(page) = authentication_page {
+            metrics = metrics.child(
+                Button::new(SharedString::from(format!("open-source-{id}")))
+                    .small()
+                    .label(self.text("打开原网页", "Open page"))
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        cx.stop_propagation();
+                        cx.open_url(&page);
+                    })),
+            );
         } else {
             metrics = metrics.child(div().text_xs().text_color(rgb(accent)).child(
                 if state == TaskState::Failed {

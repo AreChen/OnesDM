@@ -195,6 +195,8 @@ async fn fetch_stream_links(
     let kind = match mime.as_str() {
         "application/vnd.apple.mpegurl"
         | "application/x-mpegurl"
+        | "application/mpegurl"
+        | "audio/vnd.apple.mpegurl"
         | "audio/mpegurl"
         | "audio/x-mpegurl" => Some(MediaType::Hls),
         "application/dash+xml" => Some(MediaType::Dash),
@@ -248,22 +250,13 @@ fn playlist_kind(url: &reqwest::Url) -> Option<MediaType> {
 }
 
 fn embedded_streams(page: &reqwest::Url, body: &str) -> Vec<(reqwest::Url, MediaType)> {
-    use std::{collections::HashSet, sync::LazyLock};
-    static QUOTED_PLAYLIST: LazyLock<regex::Regex> = LazyLock::new(|| {
-        regex::Regex::new(
-            r#"(?i)["']([^"'<>\\\x00-\x20]+\.(?:m3u8|mpd)(?:\?[^"'<>\\\x00-\x20]*)?)["']"#,
-        )
-        .expect("valid playlist pattern")
-    });
-    let body = body.replace("\\/", "/").replace("&amp;", "&");
-    let mut seen = HashSet::new();
-    QUOTED_PLAYLIST
-        .captures_iter(&body)
-        .filter_map(|capture| {
-            let url = page.join(capture.get(1)?.as_str()).ok()?;
-            let url = super::web_url(url.as_str())?;
-            let kind = playlist_kind(&url)?;
-            seen.insert(url.clone()).then_some((url, kind))
+    use ndm_core::media_probe::{Kind, embedded_links};
+    embedded_links(page, body)
+        .into_iter()
+        .filter_map(|link| match link.kind {
+            Kind::Hls => Some((link.url, MediaType::Hls)),
+            Kind::Dash => Some((link.url, MediaType::Dash)),
+            Kind::Video | Kind::Audio => None,
         })
         .take(MAX_CANDIDATES)
         .collect()

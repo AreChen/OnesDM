@@ -257,6 +257,33 @@
   "showMore": {
     "message": "顯示更多"
   },
+  "downloadStream": {
+    "message": "下載並合併"
+  },
+  "mergeDetected": {
+    "message": "合併已偵測片段"
+  },
+  "mergePartial": {
+    "message": "只合併清單中的片段，可能缺少開頭或結尾。有播放清單時，請優先選「下載並合併」。"
+  },
+  "mergeSelected": {
+    "message": "合併所選"
+  },
+  "mergeInvalid": {
+    "message": "請選取一條影片和一條音訊，或編號連續的片段。fMP4 還需選取初始化檔案。"
+  },
+  "mergeUpdate": {
+    "message": "請更新 OnesDM 桌面版再合併所選資源。"
+  },
+  "browserSave": {
+    "message": "用瀏覽器儲存"
+  },
+  "browserStarted": {
+    "message": "瀏覽器已開始下載。"
+  },
+  "browserSaveFailed": {
+    "message": "瀏覽器無法開始下載。"
+  },
   "mediaDownloader": {
     "message": "流媒體下載"
   }

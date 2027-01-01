@@ -58,6 +58,16 @@ async fn serve(State(fixture): State<Arc<Fixture>>, AxumPath(path): AxumPath<Str
 #EXT-X-STREAM-INF:BANDWIDTH=100000,AUDIO=\"aud\"\nvideo/index.m3u8\n";
         return Response::new(Body::from(master));
     }
+    if path == "watch" {
+        return Response::builder()
+            .header("Content-Type","text/html")
+            .body(Body::from(r#"
+                <base href="/ts/">
+                <video preload="none"><source type="application/vnd.apple.mpegurl" src="index.m3u8?lang=en&amp;n=1"></video>
+                <script type="application/ld+json">{"contentUrl":"\/fmp4\/index.m3u8"}</script>
+                <a href="/movie.mp4" download>Download</a>
+            "#)).unwrap();
+    }
     if path == "master-mpeg2.m3u8" {
         let master = "#EXTM3U\n\
 #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"aud\",NAME=\"English\",LANGUAGE=\"en\",DEFAULT=YES,AUTOSELECT=YES,URI=\"audio_en/index.m3u8\"\n\
@@ -110,6 +120,46 @@ fn request(dir: &Path, url: String) -> NewTask {
 fn save_for_external_verification(path: &Path, name: &str) {
     if let Some(directory) = std::env::var_os("NDM_HLS_VERIFY_OUTPUTS") {
         std::fs::copy(path, Path::new(&directory).join(name)).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn inspect_a_page_then_download_its_ts_and_fmp4_without_plugins() {
+    use ndm_core::media_probe::{self, Inspection, Kind};
+    let page = format!("{}/watch", server(false).await);
+    let inspect = |url| async move {
+        media_probe::inspect(&url, &Default::default(), CancellationToken::new())
+            .await
+            .unwrap()
+    };
+    let Inspection::Page(links) = inspect(page.parse().unwrap()).await else {
+        panic!("missing page")
+    };
+    assert_eq!(
+        links.iter().map(|l| l.kind).collect::<Vec<_>>(),
+        [Kind::Hls, Kind::Hls, Kind::Video]
+    );
+    assert_eq!(links[0].url.query(), Some("lang=en&n=1"));
+    for (link, name) in links.iter().zip(["page-ts.mp4", "page-fmp4.mp4"]) {
+        assert!(matches!(
+            inspect(link.url.clone()).await,
+            Inspection::Hls(_)
+        ));
+        let dir = TempDir::new().unwrap();
+        let mut task = request(dir.path(), link.url.to_string());
+        task.source_url = Some(page.clone());
+        let output = download_hls(
+            &task,
+            TaskId::new_v4(),
+            &HlsOptions::default(),
+            CancellationToken::new(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert!(output.tracks >= 2);
+        assert_eq!(&std::fs::read(&output.path).unwrap()[4..8], b"ftyp");
+        save_for_external_verification(&output.path, name);
     }
 }
 

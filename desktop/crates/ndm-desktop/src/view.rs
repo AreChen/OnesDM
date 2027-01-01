@@ -7,7 +7,7 @@ use crate::{
 };
 use gpui_kit::{
     component::{
-        Icon, IconName, Sizable,
+        Disableable, Icon, IconName, Sizable,
         button::{Button, ButtonVariants},
         input::{Input, InputState},
         menu::DropdownMenu,
@@ -18,7 +18,7 @@ use gpui_kit::{
 use ndm_core::{
     DashCatalog, DashOptions, FtpSecurity, HlsCatalog, HlsOptions, NewTask, ProxyMode,
     ProxyOptions, Scheduler, SchedulerEvent, SpeedMeter, Store, Task, TaskHistory, TaskId,
-    TaskOptions, TaskState, inspect_dash_with_options, inspect_hls_with_options,
+    TaskOptions, TaskState,
 };
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -51,11 +51,6 @@ impl Section {
     fn downloads(self) -> bool {
         matches!(self, Self::All | Self::Active | Self::Completed)
     }
-}
-
-enum MediaCatalog {
-    Hls(HlsCatalog),
-    Dash(DashCatalog),
 }
 
 #[derive(Clone)]
@@ -125,13 +120,14 @@ pub(crate) struct Desktop {
     language_progress: f32,
     sidebar: crate::sidebar::Sidebar,
     new_download_open: bool,
+    page_media: Option<media::PageMedia>,
     hls_catalog: Option<(String, HlsCatalog)>,
     hls_variant: Option<usize>,
     hls_audio: Vec<String>,
     dash_catalog: Option<(String, DashCatalog)>,
     dash_variant: Option<usize>,
     dash_audio: Vec<usize>,
-    inspecting_hls: bool,
+    media_probe: Option<(String, tokio_util::sync::CancellationToken)>,
     #[cfg(any(windows, target_os = "macos"))]
     tray: Option<crate::tray::Tray>,
     #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
@@ -199,7 +195,27 @@ impl Desktop {
         let url_input = cx.new(|cx| InputState::new(window, cx).placeholder("https://…"));
         cx.observe_in(&url_input, window, |this, input, window, cx| {
             if this.new_download_open {
-                this.update_draft(input.read(cx).value().trim().to_owned(), window, cx);
+                let source = input.read(cx).value().trim().to_owned();
+                if this
+                    .media_probe
+                    .as_ref()
+                    .is_some_and(|(url, _)| url != &source)
+                    || this
+                        .page_media
+                        .as_ref()
+                        .is_some_and(|page| page.source != source)
+                    || this
+                        .hls_catalog
+                        .as_ref()
+                        .is_some_and(|(url, _)| url != &source)
+                    || this
+                        .dash_catalog
+                        .as_ref()
+                        .is_some_and(|(url, _)| url != &source)
+                {
+                    this.reset_media();
+                }
+                this.update_draft(source, window, cx);
             }
         })
         .detach();
@@ -535,12 +551,13 @@ impl Desktop {
             sidebar,
             new_download_open: false,
             hls_catalog: None,
+            page_media: None,
             hls_variant: None,
             hls_audio: Vec::new(),
             dash_catalog: None,
             dash_variant: None,
             dash_audio: Vec::new(),
-            inspecting_hls: false,
+            media_probe: None,
             #[cfg(any(windows, target_os = "macos"))]
             tray,
             #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
@@ -913,7 +930,40 @@ impl Desktop {
                 return;
             }
         };
-        let plugin_options = match self.plugin_task_options(&url, cx) {
+        let mut source_url = None;
+        let mut direct_media = false;
+        if self.media_probe.is_some() {
+            return;
+        }
+        if let Some(page) = &self.page_media
+            && page.source == url
+        {
+            let Some(link) = page.selected() else {
+                return;
+            };
+            if link.url != parsed {
+                source_url = Some(parsed.to_string());
+            }
+            parsed = link.url.clone();
+            direct_media = matches!(
+                link.kind,
+                ndm_core::media_probe::Kind::Video | ndm_core::media_probe::Kind::Audio
+            );
+        }
+        let native_media = direct_media
+            || self
+                .hls_catalog
+                .as_ref()
+                .is_some_and(|(key, _)| key == &url)
+            || self
+                .dash_catalog
+                .as_ref()
+                .is_some_and(|(key, _)| key == &url);
+        let plugin_options = match if native_media {
+            Ok(None)
+        } else {
+            self.plugin_task_options(&url, cx)
+        } {
             Ok(options) => options,
             Err(error) => {
                 self.set_notice(error.into(), cx);
@@ -991,7 +1041,9 @@ impl Desktop {
             return;
         }
         let id = TaskId::new_v4();
-        let options = if matches!(protocol_options, TaskOptions::Auto)
+        let options = if direct_media {
+            TaskOptions::AutoHttp
+        } else if matches!(protocol_options, TaskOptions::Auto)
             && self
                 .hls_catalog
                 .as_ref()
@@ -1020,7 +1072,7 @@ impl Desktop {
             url: parsed.to_string(),
             destination: PathBuf::from(destination),
             suggested_filename: crate::filenames::manual_suggestion(&parsed, &options),
-            source_url: None,
+            source_url,
             expected_size: None,
             headers: BTreeMap::new(),
         };
@@ -1045,12 +1097,7 @@ impl Desktop {
                 self.task_route = ProxyMode::Inherit;
                 self.url_input
                     .update(cx, |state, cx| state.set_value("", window, cx));
-                self.hls_catalog = None;
-                self.hls_variant = None;
-                self.hls_audio.clear();
-                self.dash_catalog = None;
-                self.dash_variant = None;
-                self.dash_audio.clear();
+                self.reset_media();
                 self.ftp_security = FtpSecurity::Auto;
                 self.auth_expanded = false;
                 for input in [
@@ -1788,6 +1835,7 @@ impl Desktop {
                     this.selection_anchor = None;
                     this.content_motion = Default::default();
                     this.new_download_open = false;
+                    this.reset_media();
                     this.cancel_file_inspection();
                     this.clear_notice();
                 }
@@ -1977,6 +2025,7 @@ impl Render for Desktop {
                                 let source = this.url_input.read(cx).value().trim().to_owned();
                                 this.update_draft(source, window, cx);
                             } else {
+                                this.reset_media();
                                 this.cancel_file_inspection();
                             }
                             cx.notify();
@@ -2114,10 +2163,10 @@ impl Render for Desktop {
                                 )
                                 .child(
                                     Button::new("inspect-hls")
-                                        .label(if self.inspecting_hls {
+                                        .label(if self.media_probe.is_some() {
                                             self.text("正在读取…", "Inspecting…")
                                         } else {
-                                            self.text("媒体选项", "Media options")
+                                            self.text("解析媒体", "Find media")
                                         })
                                         .on_click(
                                             cx.listener(|this, _, _, cx| this.inspect_media(cx)),
@@ -2126,6 +2175,13 @@ impl Render for Desktop {
                                 .child(
                                     Button::new("add-download")
                                         .primary()
+                                        .disabled(
+                                            self.media_probe.is_some()
+                                                || self
+                                                    .page_media
+                                                    .as_ref()
+                                                    .is_some_and(|page| page.selected().is_none()),
+                                        )
                                         .label(self.text("添加下载", "Add download"))
                                         .on_click(
                                             cx.listener(|this, _, window, cx| this.add(window, cx)),
@@ -2155,7 +2211,12 @@ impl Render for Desktop {
                                 )),
                         )
                         .child(self.route_picker(false, dark, cx))
-                        .child(self.engine_draft_panel(cx)),
+                        .when(
+                            self.page_media.is_none()
+                                && self.hls_catalog.is_none()
+                                && self.dash_catalog.is_none(),
+                            |panel| panel.child(self.engine_draft_panel(cx)),
+                        ),
                 );
                 if self.auth_expanded {
                     content = content.child(div().rounded_xl().border_1().border_color(rgb(border)).bg(rgb(side)).p_4().flex().flex_col().gap_3()
@@ -2172,6 +2233,11 @@ impl Render for Desktop {
                         FtpSecurity::ImplicitTls => self.text("FTP 安全：隐式 TLS", "FTP security: Implicit TLS"),
                     }).on_click(cx.listener(|this, _, _, cx| { this.ftp_security = match this.ftp_security { FtpSecurity::Auto | FtpSecurity::Plain => FtpSecurity::ExplicitTls, FtpSecurity::ExplicitTls => FtpSecurity::ImplicitTls, FtpSecurity::ImplicitTls => FtpSecurity::Auto }; cx.notify(); })))
                     .child(div().text_xs().text_color(rgb(muted)).child(self.text("密码和私钥口令会加密保存在本机。使用私钥时无需填写密码。", "Passwords and key passphrases are encrypted on this device. Leave password empty when using a private key."))));
+                }
+                if let Some(page) = &self.page_media
+                    && self.url_input.read(cx).value().trim() == page.source
+                {
+                    content = content.child(self.page_media_panel(page, cx));
                 }
                 if let Some((url, catalog)) = &self.hls_catalog
                     && self.url_input.read(cx).value().as_ref().trim() == url

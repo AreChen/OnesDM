@@ -33,6 +33,7 @@
       <label><input id="selectAll" type="checkbox"><span data-i18n="selectAll">Select visible</span></label>
       <span id="count" class="muted small"></span>
     </div>
+    <p id="mergeHelp" class="muted small" hidden></p>
   </div>
   <div id="list" class="resource-list" data-aria="list"></div>
   <p id="empty" class="empty" data-i18n="empty"></p>
@@ -40,6 +41,7 @@
 </main>
 <footer>
   <p id="feedback" class="message" role="status" aria-live="polite"></p>
+  <button id="merge" class="primary" type="button" hidden data-i18n="mergeSelected">Merge selected</button>
   <button id="download" class="primary" type="button" disabled data-i18n="downloadSelected">Download selected</button>
 </footer>
 <script src="rules.js"></script>

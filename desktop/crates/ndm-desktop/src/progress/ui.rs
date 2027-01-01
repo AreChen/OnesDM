@@ -14,6 +14,7 @@ impl Render for ProgressWindow {
         let fg = tone.rgb(0xf1f4ff, 0x19263c);
         let muted = tone.rgb(0x9baac4, 0x71809a);
         let task = self.task.clone();
+        let authentication_page = task.as_ref().and_then(crate::failure::authentication_page);
         let sharing = self.scheduler.sharing_status(self.id);
         let can_share = task
             .as_ref()
@@ -35,6 +36,12 @@ impl Render for ProgressWindow {
             FINISHED_HEIGHT
         };
         let target_height = target_height + if self.notice.is_some() { 22. } else { 0. };
+        let target_height = target_height
+            + if authentication_page.is_some() {
+                88.
+            } else {
+                0.
+            };
         if self.layout_height != target_height {
             self.layout_height = target_height;
             chrome::fit_content(window, size(px(WINDOW_WIDTH), px(target_height)), cx);
@@ -70,6 +77,9 @@ impl Render for ProgressWindow {
                 .map_or(self.text("下载完成", "Completed"), |status| {
                     crate::peer_metrics::status(status, language)
                 }),
+            (TaskState::Failed, _) if authentication_page.is_some() => {
+                self.text("需要验证", "Verification required")
+            }
             (TaskState::Failed, _) => self.text("下载失败", "Failed"),
         };
         let (downloaded, mut total) =
@@ -189,7 +199,9 @@ impl Render for ProgressWindow {
                     "继续下载时会核对已下载部分；无法可靠识别文件时需重新读取这些数据。",
                     "Resume verifies existing data; saved bytes may be reread when the server cannot prove file identity.")));
             }
-            if let Some(error) = &task.error {
+            if let Some(error) = &task.error
+                && authentication_page.is_none()
+            {
                 details = details.child(
                     div()
                         .text_xs()
@@ -295,6 +307,7 @@ impl Render for ProgressWindow {
             TaskState::Running | TaskState::Queued => {
                 Some((IconName::Pause, self.text("暂停", "Pause")))
             }
+            TaskState::Failed if authentication_page.is_some() => None,
             TaskState::Paused | TaskState::Failed => {
                 Some((IconName::Play, self.text("继续", "Resume")))
             }
@@ -647,6 +660,42 @@ impl Render for ProgressWindow {
                 })),
             );
         content = content.child(compact_footer(chips, actions));
+        if let Some(url) = authentication_page {
+            content = content.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_shrink_0()
+                    .gap_2()
+                    .child(div().text_xs().text_color(rgb(muted)).child(
+                        crate::failure::description(
+                            ndm_core::DownloadFailure::PluginAuthentication.message(),
+                            language,
+                        ),
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .child(
+                                gpui_kit::component::button::Button::new("check-source")
+                                    .small()
+                                    .primary()
+                                    .label(self.text("打开原网页", "Open page"))
+                                    .on_click(cx.listener(move |_, _, _, cx| cx.open_url(&url))),
+                            )
+                            .child(
+                                gpui_kit::component::button::Button::new("retry-after-auth")
+                                    .small()
+                                    .disabled(self.proxy_switching)
+                                    .label(self.text("重试", "Retry"))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.change_state(state, cx)
+                                    })),
+                            ),
+                    ),
+            );
+        }
         if let Some(notice) = &self.notice {
             content = content.child(
                 div()

@@ -1,5 +1,41 @@
 use super::*;
 use gpui_kit::component::Disableable;
+use ndm_core::media_probe::{self, Inspection, Kind, Link};
+
+pub(super) struct PageMedia {
+    pub source: String,
+    links: Vec<Link>,
+    selected: Option<usize>,
+    denied: bool,
+}
+
+impl PageMedia {
+    pub fn selected(&self) -> Option<&Link> {
+        self.links.get(self.selected?)
+    }
+}
+
+fn resource_label(link: &Link, index: usize, language: Language) -> String {
+    let kind = match link.kind {
+        Kind::Hls => "HLS",
+        Kind::Dash => "DASH",
+        Kind::Video => language.text("视频", "Video"),
+        Kind::Audio => language.text("音频", "Audio"),
+    };
+    let host = link.url.host_str().unwrap_or_default();
+    let name = link
+        .url
+        .path_segments()
+        .and_then(|mut p| p.next_back())
+        .unwrap_or_default();
+    let name: String = percent_encoding::percent_decode_str(name)
+        .decode_utf8_lossy()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(42)
+        .collect();
+    format!("{} · {kind} · {host}/{name}", index + 1)
+}
 
 const MAX_AUDIO_TRACKS: usize = 8;
 
@@ -37,21 +73,43 @@ fn toggle_dash_audio(
 }
 
 impl Desktop {
+    pub(super) fn reset_media(&mut self) {
+        if let Some((_, cancel)) = self.media_probe.take() {
+            cancel.cancel();
+        }
+        self.page_media = None;
+        self.reset_catalogs();
+    }
+
+    fn reset_catalogs(&mut self) {
+        self.hls_catalog = None;
+        self.dash_catalog = None;
+        self.hls_variant = None;
+        self.hls_audio.clear();
+        self.dash_variant = None;
+        self.dash_audio.clear();
+    }
+
     pub(super) fn inspect_media(&mut self, cx: &mut Context<Self>) {
-        if matches!(self.update_state, UpdateState::Installing) || self.inspecting_hls {
+        if matches!(self.update_state, UpdateState::Installing) || self.media_probe.is_some() {
             return;
         }
-        let url = self.url_input.read(cx).value().trim().to_owned();
-        let Ok(parsed) = reqwest::Url::parse(&url) else {
+        let source = self.url_input.read(cx).value().trim().to_owned();
+        let Some(url) = reqwest::Url::parse(&source)
+            .ok()
+            .filter(|_| !source.chars().any(char::is_control))
+        else {
             self.set_notice(
                 self.text("请输入有效的媒体链接。", "Enter a valid media URL.")
                     .into(),
                 cx,
             );
-            cx.notify();
             return;
         };
-        if !matches!(parsed.scheme(), "http" | "https") {
+        if !matches!(url.scheme(), "http" | "https")
+            || !url.username().is_empty()
+            || url.password().is_some()
+        {
             self.set_notice(
                 self.text(
                     "媒体链接须使用 HTTP 或 HTTPS。",
@@ -60,82 +118,197 @@ impl Desktop {
                 .into(),
                 cx,
             );
-            cx.notify();
             return;
         }
-        let dash_first = parsed.path().to_ascii_lowercase().ends_with(".mpd");
-        let request = NewTask {
-            url: url.clone(),
-            destination: self.preferences.download_dir.clone(),
-            suggested_filename: None,
-            source_url: None,
-            expected_size: None,
-            headers: BTreeMap::new(),
+        self.reset_media();
+        self.probe_media(source, url, false, cx);
+    }
+
+    fn probe_media(
+        &mut self,
+        source: String,
+        url: reqwest::Url,
+        child: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let options = ndm_core::HttpOptions {
+            proxy_mode: if self.task_route == ProxyMode::Inherit {
+                self.preferences.download_route
+            } else {
+                self.task_route
+            },
+            proxy: self.preferences.default_proxy(),
+            tun_egress: self.preferences.tun_egress.clone(),
+            user_agent: self.preferences.user_agent.clone(),
+            ..Default::default()
         };
-        let mode = if self.task_route == ProxyMode::Inherit {
-            self.preferences.download_route
-        } else {
-            self.task_route
-        };
-        let egress = self.preferences.tun_egress.clone();
-        let proxy = self.preferences.default_proxy();
-        let user_agent = self.preferences.user_agent.clone();
-        self.inspecting_hls = true;
+        let cancel = tokio_util::sync::CancellationToken::new();
+        self.media_probe = Some((source.clone(), cancel.clone()));
         self.clear_notice();
-        let result = self.runtime.spawn(async move {
-            let cancel = tokio_util::sync::CancellationToken::new();
-            let dash = DashOptions {
-                proxy: proxy.clone(),
-                proxy_mode: mode,
-                tun_egress: egress.clone(),
-                user_agent: user_agent.clone(),
-                ..Default::default()
-            };
-            if dash_first {
-                return inspect_dash_with_options(&request, &dash, cancel)
-                    .await
-                    .map(MediaCatalog::Dash);
-            }
-            let hls = HlsOptions {
-                proxy,
-                proxy_mode: mode,
-                tun_egress: egress,
-                user_agent,
-                ..Default::default()
-            };
-            match inspect_hls_with_options(&request, &hls, cancel.clone()).await {
-                Ok(catalog) => Ok(MediaCatalog::Hls(catalog)),
-                Err(_) => inspect_dash_with_options(&request, &dash, cancel)
-                    .await
-                    .map(MediaCatalog::Dash),
-            }
-        });
+        let token = cancel.clone();
+        let result = self
+            .runtime
+            .spawn(async move { media_probe::inspect(&url, &options, token).await });
         cx.spawn(async move |view, cx| {
-            let result = result.await;
+            let result = result
+                .await
+                .unwrap_or(Err(ndm_core::Error::InvalidHttpResponse));
             let _ = view.update(cx, |this, cx| {
-                this.inspecting_hls = false;
-                if this.url_input.read(cx).value().trim() == url {
-                    this.hls_catalog = None;
-                    this.dash_catalog = None;
-                    this.hls_variant = None;
-                    this.hls_audio.clear();
-                    this.dash_variant = None;
-                    this.dash_audio.clear();
-                    match result {
-                        Ok(Ok(MediaCatalog::Hls(catalog))) => this.hls_catalog = Some((url, catalog)),
-                        Ok(Ok(MediaCatalog::Dash(catalog))) => this.dash_catalog = Some((url, catalog)),
-                        Ok(Err(ndm_core::Error::DashDrmUnsupported)) => this.set_notice(this.text(
-                            "此 DASH 媒体受 DRM 保护，无法下载。", "This DASH media is DRM-protected and cannot be downloaded.").into(), cx),
-                        Ok(Err(ndm_core::Error::DashDynamicUnsupported)) => this.set_notice(this.text(
-                            "此链接是动态 DASH 直播，目前支持静态 DASH 和 HLS 直播。", "This is a dynamic DASH stream; static DASH and HLS live streams are supported.").into(), cx),
-                        _ => this.set_notice(this.text(
-                            "无法读取媒体选项，请检查格式、链接和代理。", "Could not inspect media; check the format, URL and proxy.").into(), cx),
-                    }
+                if cancel.is_cancelled() {
+                    return;
+                }
+                this.media_probe = None;
+                if this.new_download_open && this.url_input.read(cx).value().trim() == source {
+                    this.apply_inspection(source, child, result, cx);
                 }
                 cx.notify();
             });
-        }).detach();
+        })
+        .detach();
         cx.notify();
+    }
+
+    fn apply_inspection(
+        &mut self,
+        source: String,
+        child: bool,
+        result: ndm_core::Result<Inspection>,
+        cx: &mut Context<Self>,
+    ) {
+        match result {
+            Ok(Inspection::Hls(catalog)) => self.hls_catalog = Some((source, catalog)),
+            Ok(Inspection::Dash(catalog)) => self.dash_catalog = Some((source, catalog)),
+            Ok(Inspection::File(kind)) if !child => {
+                if let Ok(url) = reqwest::Url::parse(&source) {
+                    self.page_media = Some(PageMedia {
+                        source,
+                        links: vec![Link { url, kind }],
+                        selected: Some(0),
+                        denied: false,
+                    });
+                }
+            }
+            Ok(Inspection::Page(links)) if !child => {
+                self.page_media = Some(PageMedia {
+                    source,
+                    links,
+                    selected: None,
+                    denied: false,
+                });
+            }
+            Err(ndm_core::Error::HttpStatus(401 | 403)) => {
+                let page = self.page_media.get_or_insert_with(|| PageMedia {
+                    source,
+                    links: vec![],
+                    selected: None,
+                    denied: true,
+                });
+                page.denied = true;
+                page.selected = None;
+            }
+            failure => {
+                if let Some(page) = &mut self.page_media {
+                    page.selected = None;
+                }
+                let message = match failure {
+                    Err(ndm_core::Error::DashDrmUnsupported) => self.text(
+                        "此 DASH 媒体受 DRM 保护，无法下载。", "This DASH media is DRM-protected and cannot be downloaded."),
+                    Err(ndm_core::Error::DashDynamicUnsupported) => self.text(
+                        "此链接是动态 DASH 直播，目前支持静态 DASH 和 HLS 直播。", "This is a dynamic DASH stream; static DASH and HLS live streams are supported."),
+                    _ => self.text("无法读取媒体选项，请检查格式、链接和代理。", "Could not inspect media; check the format, URL and proxy."),
+                };
+                self.set_notice(message.into(), cx);
+            }
+        }
+    }
+
+    pub(super) fn page_media_panel(
+        &self,
+        page: &PageMedia,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let source = page.source.clone();
+        let mut panel = div()
+            .id("media-resources")
+            .flex()
+            .flex_col()
+            .gap_2()
+            .max_h(px(148.))
+            .overflow_y_scroll()
+            .text_xs()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(div().flex_1().min_w_0().child(if page.denied {
+                        self.text(
+                            "网站拒绝访问。请在原网页查看能否登录或验证。",
+                            "Access denied. Check the page for sign-in or verification.",
+                        )
+                    } else if page.links.is_empty() {
+                        self.text(
+                            "未找到可直接下载的媒体。播放视频后再查看扩展中的资源。",
+                            "No direct media found. Play the video and check the extension.",
+                        )
+                    } else {
+                        self.text("选择要下载的媒体", "Choose media to download")
+                    }))
+                    .child(
+                        Button::new("media-page-open")
+                            .small()
+                            .label(self.text("打开原网页", "Open page"))
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                if let Some(page) = crate::failure::web_page(&source) {
+                                    cx.open_url(&page);
+                                }
+                            })),
+                    )
+                    .child(
+                        Button::new("media-page-dismiss")
+                            .small()
+                            .disabled(self.media_probe.is_some())
+                            .label(self.text("返回原链接", "Use original URL"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.reset_media();
+                                cx.notify();
+                            })),
+                    ),
+            );
+        for (index, link) in page.links.iter().enumerate() {
+            let label = resource_label(link, index, self.preferences.language);
+            panel = panel.child(
+                Button::new(("media-resource", index))
+                    .small()
+                    .flex_shrink_0()
+                    .when(page.selected == Some(index), |button| button.primary())
+                    .disabled(self.media_probe.is_some())
+                    .label(label)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if this.media_probe.is_some() {
+                            return;
+                        }
+                        let Some(page) = &mut this.page_media else {
+                            return;
+                        };
+                        if page.source != this.url_input.read(cx).value().trim() {
+                            return;
+                        }
+                        let Some(link) = page.links.get(index).cloned() else {
+                            return;
+                        };
+                        let source = page.source.clone();
+                        page.selected = Some(index);
+                        page.denied = false;
+                        this.reset_catalogs();
+                        if matches!(link.kind, Kind::Hls | Kind::Dash) {
+                            this.probe_media(source, link.url, true, cx);
+                        }
+                        cx.notify();
+                    })),
+            );
+        }
+        panel
     }
 
     pub(super) fn dash_options_panel(

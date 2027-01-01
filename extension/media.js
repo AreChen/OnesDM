@@ -20,8 +20,25 @@
     noticeTimer = setTimeout(() => { $('feedback').textContent = ''; }, error ? 6500 : 2500);
   }
 
-  function renderSelection(shown) {
-    const selectedCount = shown.filter(item => selected.has(item.id)).length;
+  function renderSelection(shown, matching) {
+    const selection = shown.filter(item => selected.has(item.id));
+    const selectedCount = selection.length;
+    // A single consecutive series can span many display pages. Offer an
+    // explicit, counted shortcut only when the filtered series is unambiguous.
+    const series = selectedCount || selected.size ? [] : (matching || filtered()).filter(item => mediaKind(item) !== 'image');
+    const shortcut = series.some(isMediaSegment) && !series.some(isMediaManifest) && !!mergeSelection(series);
+    const group = shortcut ? series : selection;
+    const merge = shortcut || !!mergeSelection(selection);
+    $('merge').hidden = !shortcut && (selectedCount < 2 || !selection.every(item => ['video', 'audio'].includes(mediaKind(item))));
+    $('merge').disabled = busy || !merge;
+    $('merge').textContent = text(shortcut ? 'mergeDetected' : 'mergeSelected') + (merge ? ' (' + group.length + ')' : '');
+    $('merge').title = text(merge ? group.some(isMediaSegment) ? 'mergePartial' : 'mergeSelected' : 'mergeInvalid');
+    $('mergeHelp').hidden = $('merge').hidden || (merge && !group.some(isMediaSegment));
+    $('mergeHelp').textContent = text(merge ? 'mergePartial' : 'mergeInvalid');
+    // Bind exactly the resources represented by this count, never later arrivals.
+    const ids = group.map(item => item.id);
+    $('merge').onclick = () => merge && saveMedia({action:'merge', tabId, ids});
+    $('download').className = merge ? 'quiet' : 'primary';
     $('count').textContent = text('count', shown.length, items.length, selectedCount);
     $('selectAll').checked = shown.length > 0 && selectedCount === shown.length;
     $('selectAll').indeterminate = selectedCount > 0 && selectedCount < shown.length;
@@ -33,7 +50,7 @@
   function render() {
     const matching = filtered();
     const shown = matching.slice(0, limit);
-    renderSelection(shown);
+    renderSelection(shown, matching);
     $('empty').hidden = shown.length > 0;
     $('empty').textContent = text(sourceClosed ? 'closed' : !detecting ? 'pausedDetection' : items.length ? 'noMatch' : 'empty');
     $('showMore').hidden = matching.length <= shown.length;
@@ -52,7 +69,7 @@
       check.onchange = () => {
         if (check.checked) selected.add(item.id); else selected.delete(item.id);
         card.classList.toggle('selected', check.checked);
-        renderSelection(shown);
+        renderSelection(shown, matching);
       };
       const info = document.createElement('div');
       info.className = 'resource-info';
@@ -74,9 +91,19 @@
       button.className = 'quiet';
       button.type = 'button';
       button.disabled = busy || !!status?.sent;
-      button.textContent = text(status?.pending ? 'sending' : status?.sent ? 'sentShort' : 'download');
+      button.textContent = text(status?.pending ? 'sending' : status?.sent ? 'sentShort'
+        : isMediaManifest(item) ? 'downloadStream' : 'download');
       button.onclick = () => downloadItems([item.id]);
       ops.append(button);
+      if (browserSaveable(item)) {
+        const save = document.createElement('button');
+        save.className = 'quiet';
+        save.type = 'button';
+        save.disabled = busy;
+        save.textContent = text('browserSave');
+        save.onclick = () => saveMedia({action:'browserSave', tabId, id:item.id});
+        ops.append(save);
+      }
       if (status?.error) {
         const error = document.createElement('span');
         error.className = 'message error';
@@ -87,6 +114,23 @@
       card.append(check, mediaThumbnail({...item, poster: posters.get(item.id)}, language), info);
       list.append(card);
     }
+  }
+
+  async function saveMedia(message) {
+    if (busy) return;
+    busy = true;
+    render();
+    try {
+      const result = await chrome.runtime.sendMessage(message).catch(() => null);
+      if (result?.ok) {
+        for (const id of message.ids || [message.id]) selected.delete(id);
+        notice(text(message.action === 'merge' ? 'sent' : 'browserStarted'));
+      } else {
+        const key = result?.error;
+        notice(['mergeUpdate','mergeInvalid','browserSaveFailed'].includes(key)
+          ? text(key) : mediaMessage(key, language), true);
+      }
+    } finally { busy = false; render(); }
   }
 
   async function downloadItems(ids) {
@@ -128,7 +172,7 @@
     $('refresh').disabled = true;
     try {
       const checkPosters = force || Date.now() - lastPosterScan > 2500;
-      const reply = await chrome.runtime.sendMessage({action: 'media', tabId, posters: checkPosters});
+      const reply = await chrome.runtime.sendMessage({action: 'media', tabId, posters: checkPosters, scanPage:checkPosters});
       if (!Array.isArray(reply?.items)) throw new Error('resources unavailable');
       if (checkPosters) lastPosterScan = Date.now();
       language = extensionLocale(reply.language, chrome.i18n.getUILanguage());
@@ -137,7 +181,7 @@
       document.title = 'OnesDM · ' + text('title');
       sourceClosed = reply.source === null;
       detecting = reply.detecting !== false;
-      items = sourceClosed ? [] : reply.items.sort((a, b) => Number(mediaKind(a) === 'image') - Number(mediaKind(b) === 'image'));
+      items = sourceClosed ? [] : reply.items.sort((a, b) => mediaPriority(a) - mediaPriority(b));
       const ids = new Set(items.map(item => item.id));
       for (const item of items) if (item.poster) posters.set(item.id, item.poster);
       for (const tracked of [selected, results, posters]) {

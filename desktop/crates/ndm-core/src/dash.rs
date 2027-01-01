@@ -14,7 +14,10 @@ use reqwest::{
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tokio::{fs, io::AsyncWriteExt};
+use tokio::{
+    fs,
+    io::{AsyncWriteExt, BufWriter},
+};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
@@ -26,7 +29,10 @@ use crate::{
     media::{LocalInput, LocalTools, remux_local},
 };
 
+mod browser;
 mod parser;
+mod webm;
+pub use browser::BrowserTracks;
 
 const MAX_MANIFEST_BYTES: usize = 2 * 1024 * 1024;
 const MAX_RESOURCE_BYTES: usize = 64 * 1024 * 1024;
@@ -35,6 +41,9 @@ const MAX_CHECKPOINT_BYTES: u64 = 32 * 1024 * 1024;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DashOptions {
+    /// Explicitly selected local browser resources, in lieu of a manifest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub browser_tracks: Option<Box<BrowserTracks>>,
     /// Zero-based video representation; defaults to the highest bandwidth.
     pub representation_index: Option<usize>,
     /// Zero-based audio representations; defaults to the preferred audio track.
@@ -229,10 +238,57 @@ impl Network {
         let manifest = parser::parse(&fetched.bytes, &fetched.url)?;
         Ok((manifest, fetched.bytes, fetched.url))
     }
+
+    async fn whole_track(&self, url: &Url, file: fs::File) -> Result<()> {
+        let request =
+            self.client
+                .get(url.clone())
+                .headers(media_headers(&self.headers, &self.origin, url));
+        let response = send_media(&self.client, request, &self.cancel).await?;
+        if response.status() != StatusCode::OK {
+            return Err(Error::HttpStatus(response.status().as_u16()));
+        }
+        if response.headers().contains_key(header::CONTENT_RANGE)
+            || response
+                .headers()
+                .get(header::CONTENT_ENCODING)
+                .is_some_and(|v| v != "identity")
+        {
+            return Err(Error::Dash);
+        }
+        let length = response.content_length();
+        let mut stream = response.bytes_stream();
+        let mut output = BufWriter::with_capacity(256 * 1024, file);
+        let mut received = 0u64;
+        while let Some(chunk) = tokio::select! {
+            biased;
+            _ = self.cancel.cancelled() => return Err(Error::Cancelled),
+            chunk = stream.next() => chunk,
+        } {
+            let chunk = chunk.map_err(|error| Error::Network(error.without_url()))?;
+            self.progress.received(chunk.len() as u64);
+            self.limiter.wait(chunk.len(), &self.cancel).await?;
+            output.write_all(&chunk).await?;
+            received = received
+                .checked_add(chunk.len() as u64)
+                .ok_or(Error::Dash)?;
+            self.progress.add(chunk.len() as u64);
+        }
+        if received == 0 || length.is_some_and(|length| length != received) {
+            return Err(Error::Dash);
+        }
+        output.flush().await?;
+        output.get_ref().sync_all().await?;
+        Ok(())
+    }
 }
 
 pub async fn inspect_dash(request: &NewTask, cancel: CancellationToken) -> Result<DashCatalog> {
     inspect_dash_with_options(request, &DashOptions::default(), cancel).await
+}
+
+pub(crate) fn catalog_from_bytes(bytes: &[u8], url: &Url) -> Result<DashCatalog> {
+    Ok(parser::parse(bytes, url)?.catalog)
 }
 
 pub async fn inspect_dash_with_options(
@@ -607,6 +663,89 @@ fn validate_fragment(mut bytes: &[u8], initialization: bool) -> Result<()> {
     Ok(())
 }
 
+/// Check complete tracks without buffering media payloads. Only explicit
+/// browser audio selections may use a WebM container in place of MP4.
+async fn validate_whole_track(
+    path: &Path,
+    cancel: &CancellationToken,
+    browser_audio: bool,
+) -> Result<()> {
+    let path = path.to_owned();
+    let cancel = cancel.clone();
+    tokio::task::spawn_blocking(move || {
+        use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
+        let file = std::fs::File::open(path)?;
+        let mut left = file.metadata()?.len();
+        let mut reader = BufReader::new(file);
+        if browser_audio && reader.fill_buf()?.starts_with(&webm::EBML) {
+            return webm::validate_audio(&mut reader, left, &cancel);
+        }
+        let mut movie = false;
+        let mut media = false;
+        let mut fragment_pending = false;
+        let mut count = 0;
+        while left > 0 {
+            if cancel.is_cancelled() {
+                return Err(Error::Cancelled);
+            }
+            count += 1;
+            if left < 8 || count > 262_144 {
+                return Err(Error::Dash);
+            }
+            let mut header = [0; 8];
+            reader.read_exact(&mut header)?;
+            let kind = &header[4..];
+            if count == 1 && kind != b"ftyp" {
+                return Err(Error::Dash);
+            }
+            let (size, prefix) = match u32::from_be_bytes(header[..4].try_into().unwrap()) {
+                0 => (left, 8),
+                1 => {
+                    let mut extended = [0; 8];
+                    reader.read_exact(&mut extended)?;
+                    (u64::from_be_bytes(extended), 16)
+                }
+                n => (u64::from(n), 8),
+            };
+            if size < prefix || size > left {
+                return Err(Error::Dash);
+            }
+            left -= size;
+            let payload = size - prefix;
+            match kind {
+                b"moov" if movie => return Err(Error::Dash),
+                b"moov" => movie = true,
+                b"moof" if !movie || fragment_pending => return Err(Error::Dash),
+                b"moof" => fragment_pending = true,
+                b"mdat" if payload > 0 => {
+                    media = true;
+                    fragment_pending = false;
+                }
+                _ => {}
+            }
+            if matches!(kind, b"moov" | b"moof") {
+                if payload > MAX_RESOURCE_BYTES as u64 {
+                    return Err(Error::Dash);
+                }
+                let mut data = vec![0; payload as usize];
+                reader.read_exact(&mut data)?;
+                inspect_bmff_box(kind, &data, 0, &mut 65_536)?;
+            } else {
+                inspect_bmff_box(kind, &[], 0, &mut 1)?;
+                reader.seek(SeekFrom::Current(
+                    i64::try_from(payload).map_err(|_| Error::Dash)?,
+                ))?;
+            }
+        }
+        if !movie || !media || fragment_pending {
+            return Err(Error::Dash);
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|_| Error::Dash)?
+}
+
 async fn download_with_progress(
     request: &NewTask,
     id: TaskId,
@@ -617,8 +756,30 @@ async fn download_with_progress(
     work_directory: Option<&std::path::Path>,
 ) -> Result<DashOutcome> {
     let network = Network::new(request, options, cancel.clone(), progress.clone())?;
-    let (manifest, bytes, url) = network.manifest().await?;
-    let tracks = selected_tracks(&manifest, options)?;
+    let mut transport_stream = false;
+    let (tracks, bytes, url, duration_ms) = if let Some(selection) = &options.browser_tracks {
+        if !request.headers.is_empty()
+            || options.representation_index.is_some()
+            || !options.audio_indices.is_empty()
+        {
+            return Err(Error::DashUnsupported);
+        }
+        transport_stream = selection.transport_stream;
+        (
+            selection.tracks(&network.origin)?,
+            serde_json::to_vec(selection)?,
+            network.origin.clone(),
+            None,
+        )
+    } else {
+        let (manifest, bytes, url) = network.manifest().await?;
+        (
+            selected_tracks(&manifest, options)?,
+            bytes,
+            url,
+            manifest.catalog.duration_ms,
+        )
+    };
     let installed = LocalTools::installed_directory();
     let tools = LocalTools::new(
         tool_directory
@@ -694,7 +855,32 @@ async fn download_with_progress(
             .open(&path)
             .await?;
         owned.push(path.clone());
+        let input = LocalInput {
+            path: path.clone(),
+            kind: if options.browser_tracks.is_some() && tracks.len() == 1 {
+                None
+            } else {
+                Some(track.kind)
+            },
+            language: track.language.clone(),
+            title: track.label.clone(),
+            default: track.default,
+        };
+        if let Some(url) = parser::Resource::whole_track(&track.resources) {
+            network.whole_track(url, file).await?;
+            let browser_audio = options.browser_tracks.is_some() && track.kind == "audio";
+            validate_whole_track(&path, &cancel, browser_audio).await?;
+            inputs.push(input);
+            continue;
+        }
         for resource in &track.resources {
+            let validate = |bytes: &[u8]| {
+                if transport_stream {
+                    browser::validate_ts(bytes)
+                } else {
+                    validate_fragment(bytes, resource.initialization)
+                }
+            };
             if cancel.is_cancelled() {
                 save_checkpoint(&directory, &checkpoint).await?;
                 return Err(Error::Cancelled);
@@ -734,9 +920,11 @@ async fn download_with_progress(
             };
             let data = if fetched.unchanged {
                 let bytes = existing.ok_or(Error::DashRecovery)?;
+                validate(&bytes)?;
                 progress.add_existing(bytes.len() as u64);
                 bytes
             } else {
+                validate(&fetched.bytes)?;
                 if let Some(receipt) = cached {
                     // Some CDNs return 200 for conditional GET. Accept that
                     // response only after both its validator and its complete
@@ -748,7 +936,6 @@ async fn download_with_progress(
                         return Err(Error::DashRecovery);
                     }
                 } else {
-                    validate_fragment(&fetched.bytes, resource.initialization)?;
                     write_file(&part, &fetched.bytes).await?;
                     checkpoint.resources.insert(
                         resource_index,
@@ -764,19 +951,12 @@ async fn download_with_progress(
                 }
                 fetched.bytes
             };
-            validate_fragment(&data, resource.initialization)?;
             file.write_all(&data).await?;
             resource_index += 1;
         }
         file.sync_all().await?;
         save_checkpoint(&directory, &checkpoint).await?;
-        inputs.push(LocalInput {
-            path,
-            kind: Some(track.kind),
-            language: track.language.clone(),
-            title: track.label.clone(),
-            default: track.default,
-        });
+        inputs.push(input);
     }
     progress.set_total(Some(progress.snapshot().downloaded));
     let prefix = directory.join("dash-output");
@@ -787,15 +967,8 @@ async fn download_with_progress(
         }
         owned.push(path);
     }
-    let (output, tracks) = remux_local(
-        &tools,
-        &inputs,
-        &prefix,
-        manifest.catalog.duration_ms,
-        &cancel,
-        &progress,
-    )
-    .await?;
+    let (output, tracks) =
+        remux_local(&tools, &inputs, &prefix, duration_ms, &cancel, &progress).await?;
     if cancel.is_cancelled() {
         return Err(Error::Cancelled);
     }
@@ -859,6 +1032,89 @@ mod tests {
         initialization[moov_offset..moov_offset + 4]
             .copy_from_slice(&((moov_size + child.len()) as u32).to_be_bytes());
         initialization
+    }
+
+    #[tokio::test]
+    async fn only_browser_audio_accepts_complete_clear_webm() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("track.mp4");
+        let cancel = CancellationToken::new();
+        let sample = include_bytes!("../tests/fixtures/dash/silence.weba");
+        std::fs::write(&path, sample).unwrap();
+        validate_whole_track(&path, &cancel, true).await.unwrap();
+        assert!(validate_whole_track(&path, &cancel, false).await.is_err());
+
+        // Replace the Language element with ContentEncodings of equal length.
+        let mut protected = *sample;
+        let offset = protected
+            .windows(7)
+            .position(|w| w == b"\x22\xb5\x9c\x83und")
+            .unwrap();
+        protected[offset..offset + 7].copy_from_slice(b"\x6d\x80\x84\x62\x40\x81\x00");
+        std::fs::write(&path, protected).unwrap();
+        assert!(matches!(
+            validate_whole_track(&path, &cancel, true).await,
+            Err(Error::DashDrmUnsupported)
+        ));
+        for data in [
+            &sample[..sample.len() - 1],
+            b"\x1a\x45\xdf\xa3\xff",
+            b"<html>Login</html>",
+        ] {
+            std::fs::write(&path, data).unwrap();
+            assert!(validate_whole_track(&path, &cancel, true).await.is_err());
+        }
+        std::fs::write(&path, sample).unwrap();
+        cancel.cancel();
+        assert!(matches!(
+            validate_whole_track(&path, &cancel, true).await,
+            Err(Error::Cancelled)
+        ));
+    }
+
+    #[tokio::test]
+    async fn complete_track_checks_metadata_and_skips_large_payloads() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("track.mp4");
+        let cancel = CancellationToken::new();
+        let init = include_bytes!("../tests/fixtures/dash/init-stream0.m4s");
+        let mut file = std::fs::File::create(&path).unwrap();
+        file.write_all(init).unwrap();
+        file.write_all(&1_u32.to_be_bytes()).unwrap();
+        file.write_all(b"mdat").unwrap();
+        let size = MAX_RESOURCE_BYTES as u64 + 1024;
+        file.write_all(&size.to_be_bytes()).unwrap();
+        file.set_len(init.len() as u64 + size).unwrap();
+        validate_whole_track(&path, &cancel, false).await.unwrap();
+        file.set_len(init.len() as u64 + size - 1).unwrap();
+        assert!(matches!(
+            validate_whole_track(&path, &cancel, false).await,
+            Err(Error::Dash)
+        ));
+        drop(file);
+        let mut protected = fixture_initialization_with_movie_child(&boxed(b"pssh", &[]));
+        protected.extend(boxed(b"mdat", &[0; 8]));
+        std::fs::write(&path, protected).unwrap();
+        assert!(matches!(
+            validate_whole_track(&path, &cancel, false).await,
+            Err(Error::DashDrmUnsupported)
+        ));
+    }
+
+    #[test]
+    fn selected_transport_streams_reject_scrambling_damage_and_non_media() {
+        let mut packets = *include_bytes!("../tests/fixtures/hls/ts/seg000.ts");
+        browser::validate_ts(&packets).unwrap();
+        assert!(browser::validate_ts(&packets[1..]).is_err());
+        assert!(browser::validate_ts(b"<html>Login</html>").is_err());
+        packets[188 + 3] |= 0x80;
+        assert!(matches!(
+            browser::validate_ts(&packets),
+            Err(Error::DashDrmUnsupported)
+        ));
+        packets[0] = 0;
+        assert!(matches!(browser::validate_ts(&packets), Err(Error::Dash)));
     }
 
     #[test]

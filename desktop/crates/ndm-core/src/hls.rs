@@ -332,7 +332,11 @@ pub async fn inspect_hls_with_options(
                 Error::Hls
             }
         })?;
-    match m3u8_rs::parse_playlist_res(text.content.as_bytes()).map_err(|_| Error::Hls)? {
+    catalog_from_bytes(text.content.as_bytes())
+}
+
+pub(crate) fn catalog_from_bytes(bytes: &[u8]) -> Result<HlsCatalog> {
+    match m3u8_rs::parse_playlist_res(bytes).map_err(|_| Error::Hls)? {
         Playlist::MediaPlaylist(_) => Ok(HlsCatalog {
             direct_media: true,
             variants: Vec::new(),

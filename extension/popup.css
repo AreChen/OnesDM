@@ -17,9 +17,9 @@ main { display: grid; gap: 10px; padding: 13px; }
 .resource-action .badge { background: transparent; border: 1px solid color-mix(in srgb, currentColor 45%, transparent); color: inherit; }
 .resources .page-actions { margin-top: 8px; }
 .recent { display: grid; margin-top: 7px; }
-.recent > div { display: flex; align-items: center; gap: 7px; padding: 4px 0; }
+.recent > div { display: flex; align-items: center; flex-wrap: wrap; gap: 7px; padding: 4px 0; }
 .recent > div + div { border-top: 1px solid var(--line); }
-.recent .stack { flex: 1; }
+.recent .stack { flex: 1; min-width: 88px; }
 .recent strong, .recent button { font-size: 11px; }
 .recent button { min-height: 24px; padding: 2px 7px; flex-shrink: 0; }
 .setting-row { display: flex; gap: 12px; align-items: center; justify-content: space-between; }

@@ -19,6 +19,19 @@ pub(super) struct Resource {
     pub initialization: bool,
 }
 
+impl Resource {
+    // Template/List always have both an initialization and media fragments.
+    // A single resource denotes a self-contained representation.
+    pub(super) fn whole_track(resources: &[Self]) -> Option<&Url> {
+        match resources {
+            [resource] if !resource.initialization && resource.range.is_none() => {
+                Some(&resource.url)
+            }
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct Track {
     pub resources: Vec<Resource>,
@@ -346,12 +359,53 @@ fn resources(
                     || named(*node, "SegmentBase")
             })
         })
-        .ok_or(Error::DashUnsupported)?
-        .tag_name()
-        .name();
-    if kind == "SegmentBase" {
-        return Err(Error::DashUnsupported);
+        .map(|node| node.tag_name().name());
+    if kind.is_none() || kind == Some("SegmentBase") {
+        // A same-file sidx lets a player seek. For a full download we can
+        // consume the representation once, including its initialization.
+        if !hierarchy.iter().rev().take(2).any(|node| {
+            child(*node, "BaseURL")
+                .and_then(|url| url.text())
+                .is_some_and(|text| !text.trim().is_empty())
+        }) || base.path().ends_with('/')
+        {
+            return Err(Error::DashUnsupported);
+        }
+        for node in hierarchy
+            .iter()
+            .filter_map(|node| child(*node, "SegmentBase"))
+        {
+            range(node.attribute("indexRange"))?;
+            if node
+                .attribute("presentationTimeOffset")
+                .map(integer)
+                .transpose()?
+                .unwrap_or(0)
+                != 0
+            {
+                return Err(Error::DashUnsupported);
+            }
+            for name in ["Initialization", "RepresentationIndex"] {
+                if let Some(part) = child(node, name) {
+                    range(part.attribute("range"))?;
+                    if let Some(source) = part.attribute("sourceURL")
+                        && join(base, source)? != *base
+                    {
+                        return Err(Error::DashUnsupported);
+                    }
+                }
+            }
+        }
+        return Ok((
+            vec![Resource {
+                url: base.clone(),
+                range: None,
+                initialization: false,
+            }],
+            period_ms,
+        ));
     }
+    let kind = kind.ok_or(Error::DashUnsupported)?;
     let nodes: Vec<_> = hierarchy
         .iter()
         .filter_map(|node| child(*node, kind))
@@ -680,6 +734,42 @@ mod tests {
         .unwrap();
         assert_eq!(parsed.video[0].resources.len(), 4);
         assert_eq!(parsed.video[0].resources[3].url.path(), "/segment-2000");
+    }
+
+    #[test]
+    fn single_file_representations_require_a_real_media_base_and_local_initialization() {
+        let base = Url::parse("https://example.test/v/movie.mpd").unwrap();
+        for (body, valid) in [
+            ("<BaseURL>track.mp4</BaseURL>", true),
+            (
+                r#"<BaseURL>track.mp4</BaseURL><SegmentBase indexRange="512-713"><Initialization range="0-511"/></SegmentBase>"#,
+                true,
+            ),
+            ("<SegmentBase/>", false),
+            ("<BaseURL>directory/</BaseURL>", false),
+            (
+                r#"<BaseURL>track.mp4</BaseURL><SegmentBase indexRange="10-1"/>"#,
+                false,
+            ),
+            (
+                r#"<BaseURL>track.mp4</BaseURL><SegmentBase><Initialization sourceURL="other.mp4"/></SegmentBase>"#,
+                false,
+            ),
+        ] {
+            let xml = mpd(&format!(
+                r#"<AdaptationSet mimeType="video/mp4"><Representation>{body}</Representation></AdaptationSet>"#
+            ));
+            let parsed = parse(xml.as_bytes(), &base);
+            assert_eq!(parsed.is_ok(), valid, "{body}");
+            if let Ok(parsed) = parsed {
+                assert_eq!(
+                    Resource::whole_track(&parsed.video[0].resources)
+                        .unwrap()
+                        .path(),
+                    "/v/track.mp4"
+                );
+            }
+        }
     }
 
     #[test]

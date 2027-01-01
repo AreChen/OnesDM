@@ -185,6 +185,10 @@
   addEventListener('scroll', () => { if (chips.size) schedule(); }, {passive: true, capture: true});
   addEventListener('resize', schedule, {passive: true});
   chrome.runtime.onMessage.addListener((message, sender, reply) => {
+    if (message.action === 'pageMediaSources' && sender.id === chrome.runtime.id) {
+      reply({page: location.href, sources: pageMediaSources(document)});
+      return;
+    }
     if (message.action === 'mediaChanged') refresh();
     if (message.action === 'mediaPosters' && sender.id === chrome.runtime.id) reply(playerPosters(message.items));
   });

@@ -4998,6 +4998,7 @@ dependencies = [
  "getrandom 0.4.4",
  "hex",
  "hls-engine",
+ "html5ever",
  "httpdate",
  "hyper-util",
  "isolang",
@@ -5007,6 +5008,7 @@ dependencies = [
  "percent-encoding",
  "rand 0.10.5",
  "rcgen",
+ "regex",
  "reqwest",
  "roxmltree 0.21.3",
  "rusqlite",
@@ -5029,7 +5031,7 @@ dependencies = [
 
 [[package]]
 name = "ndm-desktop"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "caseless",
  "embed-resource",
@@ -5065,13 +5067,12 @@ dependencies = [
 
 [[package]]
 name = "ndm-host"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "embed-resource",
  "jsonc-parser",
  "ndm-core",
  "ndm-plugin-sdk",
- "regex",
  "reqwest",
  "serde",
  "serde_json",

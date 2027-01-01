@@ -110,6 +110,7 @@ enum Command {
 #[serde(deny_unknown_fields)]
 struct BrowserTask {
     url: String,
+    browser_tracks: Option<Box<ndm_core::BrowserTracks>>,
     source_url: Option<String>,
     suggested_filename: Option<String>,
     expected_size: Option<u64>,
@@ -171,31 +172,63 @@ impl BrowserTask {
                 return None;
             }
         }
-        let is_hls = self.media_type.as_deref().is_some_and(|mime| {
-            matches!(
-                mime.split(';')
-                    .next()
-                    .unwrap_or("")
-                    .trim()
-                    .to_ascii_lowercase()
-                    .as_str(),
-                "application/vnd.apple.mpegurl"
-                    | "application/x-mpegurl"
-                    | "audio/mpegurl"
-                    | "audio/x-mpegurl"
-            )
-        });
-        let is_dash = self.media_type.as_deref().is_some_and(|mime| {
-            mime.split(';')
-                .next()
-                .unwrap_or("")
-                .trim()
-                .eq_ignore_ascii_case("application/dash+xml")
-        });
-        let options = if is_hls {
+        let mime = self
+            .media_type
+            .as_deref()
+            .unwrap_or_default()
+            .split(';')
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
+        let path = url.path().to_ascii_lowercase();
+        let generic = matches!(
+            mime.as_str(),
+            "" | "application/octet-stream" | "binary/octet-stream"
+        );
+        let is_hls = matches!(
+            mime.as_str(),
+            "application/vnd.apple.mpegurl"
+                | "application/x-mpegurl"
+                | "application/mpegurl"
+                | "audio/vnd.apple.mpegurl"
+                | "audio/mpegurl"
+                | "audio/x-mpegurl"
+        ) || generic && path.ends_with(".m3u8");
+        let is_dash = mime == "application/dash+xml" || generic && path.ends_with(".mpd");
+        let options = if let Some(selection) = self.browser_tracks {
+            if !headers.is_empty()
+                || self.media_type.is_some()
+                || self.plugin.is_some()
+                || self.expected_size.is_some()
+                || self.source_url.is_none()
+            {
+                return None;
+            }
+            selection.validate(&url).ok()?;
+            TaskOptions::Dash(DashOptions {
+                browser_tracks: Some(selection),
+                ..Default::default()
+            })
+        } else if is_hls {
             TaskOptions::Hls(HlsOptions::default())
         } else if is_dash {
             TaskOptions::Dash(DashOptions::default())
+        } else if mime.starts_with("video/")
+            || mime.starts_with("audio/")
+            || mime.starts_with("image/")
+            || matches!(mime.as_str(), "application/ogg" | "application/mp4")
+            || generic
+                && self.plugin.is_none()
+                && (media_filename(&path)
+                    || self
+                        .suggested_filename
+                        .as_deref()
+                        .is_some_and(media_filename))
+        {
+            // The browser has already resolved a file. A page engine matching
+            // the host must not extract it again or inherit its request headers.
+            TaskOptions::AutoHttp
         } else {
             TaskOptions::Auto
         };
@@ -229,6 +262,51 @@ impl BrowserTask {
             options,
         ))
     }
+}
+
+fn media_filename(name: &str) -> bool {
+    name.rsplit_once('.').is_some_and(|(_, extension)| {
+        matches!(
+            extension.to_ascii_lowercase().as_str(),
+            "mp4"
+                | "m4v"
+                | "m4s"
+                | "ts"
+                | "cmfv"
+                | "cmfa"
+                | "webm"
+                | "mkv"
+                | "mov"
+                | "avi"
+                | "flv"
+                | "ogv"
+                | "mpeg"
+                | "mpg"
+                | "mp3"
+                | "m4a"
+                | "aac"
+                | "ogg"
+                | "oga"
+                | "opus"
+                | "flac"
+                | "wav"
+                | "aiff"
+                | "aif"
+                | "png"
+                | "jpg"
+                | "jpeg"
+                | "webp"
+                | "gif"
+                | "avif"
+                | "svg"
+                | "bmp"
+                | "ico"
+                | "tif"
+                | "tiff"
+                | "heic"
+                | "heif"
+        )
+    })
 }
 
 pub struct Host {
@@ -279,9 +357,9 @@ impl Host {
                         })
                     })
                     .collect();
-                json!({"ok":true,"protocol":1,"desktop_version":env!("CARGO_PKG_VERSION"),"plugins":plugins})
+                json!({"ok":true,"protocol":1,"desktop_version":env!("CARGO_PKG_VERSION"),"plugins":plugins,"media_merge":true})
             }
-            Command::Prepare { id, mut task } => {
+            Command::Prepare { id, task } => {
                 // A retry of an existing handoff keeps its original destination even
                 // when the application default changes between prepare requests.
                 let (destination, original_options) = match self.store.get(id) {
@@ -289,7 +367,7 @@ impl Host {
                     Ok(None) => (self.destination.clone(), None),
                     Err(_) => return json!({"ok":false,"error":"prepare_failed"}),
                 };
-                let requested_plugin = task.plugin.take();
+                let requested_plugin = task.plugin.clone();
                 let Some((task, mut options)) = task.validate(destination) else {
                     return json!({"ok":false,"error":"invalid_request"});
                 };

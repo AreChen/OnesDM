@@ -17,6 +17,7 @@ mod http;
 mod installation;
 mod instance;
 mod media;
+pub mod media_probe;
 mod model;
 pub mod plugin_engine;
 mod plugin_transfer;
@@ -29,8 +30,9 @@ mod store;
 mod task_progress;
 
 pub use dash::{
-    DashAudio, DashCatalog, DashOptions, DashOutcome, DashRepresentation, download_dash,
-    download_dash_with_media_tool, execute_dash, inspect_dash, inspect_dash_with_options,
+    BrowserTracks, DashAudio, DashCatalog, DashOptions, DashOutcome, DashRepresentation,
+    download_dash, download_dash_with_media_tool, execute_dash, inspect_dash,
+    inspect_dash_with_options,
 };
 pub use diagnostics::{
     DownloadFailure, HttpDiagnostics, HttpRangeMode, HttpStage, ProxyMode, ProxyRoute,

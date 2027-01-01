@@ -257,6 +257,33 @@
   "showMore": {
     "message": "더 보기"
   },
+  "downloadStream": {
+    "message": "다운로드 후 병합"
+  },
+  "mergeDetected": {
+    "message": "감지된 조각 병합"
+  },
+  "mergePartial": {
+    "message": "목록에 있는 조각만 병합합니다. 전체 동영상을 저장하려면 재생목록이 있을 때 재생목록을 선택하세요."
+  },
+  "mergeSelected": {
+    "message": "선택 항목 병합"
+  },
+  "mergeInvalid": {
+    "message": "동영상과 오디오를 하나씩 선택하거나 번호가 연속된 조각을 선택하세요. fMP4는 초기화 파일도 필요합니다."
+  },
+  "mergeUpdate": {
+    "message": "선택한 항목을 병합하려면 OnesDM 데스크톱 앱을 업데이트하세요."
+  },
+  "browserSave": {
+    "message": "브라우저로 저장"
+  },
+  "browserStarted": {
+    "message": "브라우저 다운로드가 시작됐습니다."
+  },
+  "browserSaveFailed": {
+    "message": "브라우저에서 다운로드를 시작할 수 없습니다."
+  },
   "mediaDownloader": {
     "message": "미디어 다운로더"
   }

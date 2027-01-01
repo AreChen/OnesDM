@@ -257,6 +257,33 @@
   "showMore": {
     "message": "さらに表示"
   },
+  "downloadStream": {
+    "message": "ダウンロードして結合"
+  },
+  "mergeDetected": {
+    "message": "検出した断片を結合"
+  },
+  "mergePartial": {
+    "message": "一覧の断片だけを結合します。動画全体を保存するには、可能ならプレイリストを選んでください。"
+  },
+  "mergeSelected": {
+    "message": "選択項目を結合"
+  },
+  "mergeInvalid": {
+    "message": "映像と音声を1つずつ、または連番の断片を選択してください。fMP4 には初期化ファイルも必要です。"
+  },
+  "mergeUpdate": {
+    "message": "選択項目を結合するには OnesDM デスクトップ版を更新してください。"
+  },
+  "browserSave": {
+    "message": "ブラウザで保存"
+  },
+  "browserStarted": {
+    "message": "ブラウザでダウンロードを開始しました。"
+  },
+  "browserSaveFailed": {
+    "message": "ブラウザでダウンロードを開始できませんでした。"
+  },
   "mediaDownloader": {
     "message": "メディアダウンローダー"
   }

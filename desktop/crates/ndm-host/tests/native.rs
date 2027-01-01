@@ -65,11 +65,7 @@ fn browser_route_placeholders_allow_a_model_filename_and_keep_custom_names() {
     }
 }
 
-#[test]
-fn browser_context_exposes_versions_and_requires_an_eligible_page_engine() {
-    let directory = tempfile::tempdir().unwrap();
-    let profile = directory.path();
-    let store = Arc::new(Store::open(&profile.join("tasks.db")).unwrap());
+fn install_page_fixture(profile: &std::path::Path) {
     let package = profile.join("page.zip");
     let mut archive = zip::ZipWriter::new(File::create(&package).unwrap());
     let file = zip::write::SimpleFileOptions::default();
@@ -91,10 +87,19 @@ fn browser_context_exposes_versions_and_requires_an_eligible_page_engine() {
     archive.write_all(b"fixture").unwrap();
     archive.finish().unwrap();
     PluginRegistry::new(profile).import(&package).unwrap();
+}
+
+#[test]
+fn browser_context_exposes_versions_and_requires_an_eligible_page_engine() {
+    let directory = tempfile::tempdir().unwrap();
+    let profile = directory.path();
+    let store = Arc::new(Store::open(&profile.join("tasks.db")).unwrap());
+    install_page_fixture(profile);
     let host = Host::new(store.clone(), profile.join("downloads"));
 
     let page = "http://media.test/watch";
     let context = host.handle(json!({"type":"browser_context","page_url":page}));
+    assert_eq!(context["media_merge"], true);
     assert_eq!(context["desktop_version"], env!("CARGO_PKG_VERSION"));
     assert_eq!(
         context["plugins"],
@@ -116,6 +121,103 @@ fn browser_context_exposes_versions_and_requires_an_eligible_page_engine() {
         false
     );
     assert_eq!(host.handle(json!({"type":"prepare","id":TaskId::new_v4(),"task":{"url":other,"plugin":"page-fixture"}}))["error"], "plugin_unavailable");
+}
+
+#[test]
+fn browser_merge_prepares_one_validated_task_without_shared_headers() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open(&directory.path().join("tasks.db")).unwrap());
+    let host = Host::new(store.clone(), directory.path().to_owned());
+    let id = TaskId::new_v4();
+    let first = "https://cdn.test/part1.ts";
+    let task = json!({"url":first,"source_url":"https://page.test/watch",
+        "suggested_filename":"My film.mp4",
+        "browser_tracks":{"video":[first,"https://cdn.test/part2.ts"],"audio":[],"transport_stream":true}});
+    let prepare =
+        |id, task: &serde_json::Value| host.handle(json!({"type":"prepare","id":id,"task":task}));
+    assert_eq!(prepare(id, &task)["state"], "prepared");
+    assert_eq!(prepare(id, &task)["state"], "prepared");
+    let stored = store.get(id).unwrap().unwrap();
+    assert_eq!(
+        stored.request.suggested_filename.as_deref(),
+        Some("My film.mp4")
+    );
+    assert!(stored.request.headers.is_empty());
+    assert!(
+        matches!(stored.options, TaskOptions::Dash(ref options) if options.browser_tracks.is_some())
+    );
+    for other in [
+        first,
+        "file:///part2.ts",
+        "https://other.test/part2.ts",
+        "https://cdn.test/part3.ts",
+        "https://cdn.test/part2.ts?range=0-20",
+        "https://cdn.test/different2.ts",
+    ] {
+        let mut invalid = task.clone();
+        invalid["browser_tracks"]["video"][1] = json!(other);
+        assert_eq!(
+            prepare(TaskId::new_v4(), &invalid)["error"],
+            "invalid_request"
+        );
+    }
+    for (key, value) in [
+        ("plugin", json!("page")),
+        ("headers", json!({"cookie":"fixture"})),
+        ("url", json!("https://other.test/part1.ts")),
+        ("expected_size", json!(20)),
+    ] {
+        let mut invalid = task.clone();
+        invalid[key] = value;
+        assert_eq!(
+            prepare(TaskId::new_v4(), &invalid)["error"],
+            "invalid_request"
+        );
+    }
+}
+
+#[test]
+fn browser_resolved_files_do_not_go_back_to_a_matching_page_engine() {
+    let directory = tempfile::tempdir().unwrap();
+    let profile = directory.path();
+    let store = Arc::new(Store::open(&profile.join("tasks.db")).unwrap());
+    install_page_fixture(profile);
+    let host = Host::new(store.clone(), profile.join("downloads"));
+    for (path, mime, name, route) in [
+        ("watch", "text/html", None, "page"),
+        ("export?id=1", "Video/MP4; codecs=avc1", None, "http"),
+        ("stream", "audio/mpeg", None, "http"),
+        ("poster", "image/webp", None, "http"),
+        ("get", "application/octet-stream", Some("clip.MOV"), "http"),
+        ("file.mp4?dl=1", "", None, "http"),
+        ("master.m3u8", "application/octet-stream", None, "hls"),
+        ("media", "audio/x-mpegurl", None, "hls"),
+        ("live", "application/mpegurl", None, "hls"),
+        ("audio-stream", "audio/vnd.apple.mpegurl", None, "hls"),
+        ("manifest.mpd", "", None, "dash"),
+        ("presentation", "application/dash+xml", None, "dash"),
+    ] {
+        let id = TaskId::new_v4();
+        let msg = json!({"type":"prepare","id":id,"task":{
+            "url":format!("https://video.test/{path}"),"media_type":mime,
+            "suggested_filename":name,"expected_size":4242
+        }});
+        assert_eq!(host.handle(msg.clone())["state"], "prepared");
+        assert_eq!(host.handle(msg)["state"], "prepared");
+        let task = store.get(id).unwrap().unwrap();
+        let engine = match task.options {
+            TaskOptions::Plugin(_) => "page",
+            TaskOptions::AutoHttp => "http",
+            TaskOptions::Hls(_) => "hls",
+            TaskOptions::Dash(_) => "dash",
+            _ => panic!("unexpected route for {path}"),
+        };
+        assert_eq!(engine, route, "{path}");
+        assert_eq!(
+            task.request.expected_size.is_none(),
+            matches!(route, "hls" | "dash")
+        );
+    }
 }
 
 #[test]

@@ -3,7 +3,7 @@
 ## English
 
 1. Install and start the desktop version shown in the ZIP filename.
-2. Extract `NDM-Next-Extension-Desktop-<desktop-version>-v<extension-version>.zip` into a permanent folder.
+2. Extract `OnesDM-Extension-Desktop-<desktop-version>-v<extension-version>.zip` into a permanent folder.
 3. Open `chrome://extensions` (or `edge://extensions`), turn on Developer mode, choose **Load unpacked**, and select that folder containing `manifest.json`.
 4. Open the extension settings and choose **OnesDM** as the download manager. Eligible downloads are now captured; files smaller than 1 MB stay in the browser by default.
 
@@ -43,6 +43,19 @@ downloads. Under **Settings**, choose one of the nine OnesDM interface
 languages or follow the browser. **Versions and plugins** lists the extension, desktop
 and installed plugin versions whenever the desktop provides them.
 
+You can also paste a web page URL under **New download** and choose **Find media**. The desktop reads the page without running scripts. Select a listed file, HLS playlist or DASH manifest, then choose **Add download**. Use **Use original URL** to return to the page and its plugin choices. The built-in route works without yt-dlp.
+
+Open **Page resources** to check the files and playlists a player declares, even before playback. For dynamically loaded media, start playback and refresh the resource list. You can also use **Save in browser** in the extension popup for a direct file.
+
+- If an HLS or DASH playlist appears, choose **Download & merge**. OnesDM follows the playlist and saves a single file. Playback can stop once the task is queued.
+- Select the MP4 video and its separate M4A or complete WebM audio file, then choose **Merge selected**. Update the desktop app and extension together for this command.
+- For numbered TS or fMP4 segments, choose **Merge detected parts** or select a consecutive range. Include the initialization file for each fMP4 track. Without a playlist, the extension only knows about the parts the browser requested. Check the count before saving. A missed beginning or ending cannot be inferred.
+- **Save in browser** starts a normal browser download for an individual media file. It does not send browser credentials to the page plugin. A site can allow playback without offering a downloadable file. The manual merge command needs accessible media URLs and does not copy sign-in headers between parts.
+
+OnesDM copies the original streams without recording playback or re-encoding. The local merger tries MP4 first and can use MKV if necessary. DRM-protected tracks are unsupported.
+
+If a page plugin reports **Verification required**, choose **Open page** in the progress window. Complete any steps the site shows. Use **Retry** to try the original task again. A site may provide no separate verification page. Signing in to the browser does not sign in the plugin.
+
 The extension offers **Send page to a plugin** when the desktop reports
 a compatible installed engine. This sends the page URL to the selected
 engine after you click. The compact player control appears on hover or
@@ -52,7 +65,7 @@ keyboard focus. Close it for the current page with **×**, or switch off
 ## 简体中文
 
 1. 安装并启动 ZIP 文件名标明的桌面版本。
-2. 将 `NDM-Next-Extension-Desktop-<桌面版本>-v<扩展版本>.zip` 解压到固定目录。
+2. 将 `OnesDM-Extension-Desktop-<桌面版本>-v<扩展版本>.zip` 解压到固定目录。
 3. 打开 `chrome://extensions`（Edge 为 `edge://extensions`），开启开发者模式，点击**加载已解压的扩展程序**，选择包含 `manifest.json` 的目录。
 4. 打开扩展设置，将下载管理器设为 **OnesDM**。符合规则的下载将自动接管；默认小于 1 MB 的文件仍由浏览器下载。
 
@@ -72,10 +85,23 @@ macOS 或 Linux 若要继续使用旧扩展，可复制扩展 ID，粘贴到 **O
 构建完成后，在对应运行中下载 `ndm-next-extension` 产物。桌面发布附有同一标签构建的扩展 ZIP。
 `extension-v*` 标签会单独发布扩展 ZIP 和校验值。[扩展构建](https://github.com/AreChen/NDM-Next/actions/workflows/extension-build.yml)
 
-点 **打开网页资源** 可搜索和选择当前标签页已发现的图片、音视频、HLS 和 DASH。
+不装 yt-dlp 也能解析网页。在桌面端 **新建下载** 中粘贴网址，点 **解析媒体**，选中网页列出的文件、HLS 或 DASH 清单，再点 **添加下载**。点 **返回原链接** 可以重新选择网页解析插件。桌面端不会执行网页脚本。
+
+点 **打开网页资源** 可搜索和选择当前标签页已发现的图片、音视频、HLS 和 DASH。扩展也会查看播放器预先列出的地址。动态加载的媒体可以播放后再刷新列表。单个文件还可从扩展弹窗直接点 **用浏览器保存**。
 有可用的图片、播放器封面或视频帧时，资源条目会显示缩略图。文件大小门槛用于自动接管。
 在 **设置** 可从 OnesDM 的九种界面语言中选择，或跟随浏览器。**版本与插件** 会显示扩展、
 桌面端和已安装插件的版本。
+
+网页把视频拆成很多段时，先播放视频，点 **打开网页资源**。
+
+- 看到 HLS 或 DASH 播放清单时，优先点 **下载并合并**。OnesDM 会按清单取齐分段，合成一个文件。任务加入队列后可以停止播放。
+- 画面和声音分开时，勾选 MP4 视频和对应的 M4A 或完整 WebM 音频文件，点 **合并所选**。这项功能需要同时更新扩展和桌面端。
+- 只有带编号的 TS 或 fMP4 片段时，可以点 **合并已检测片段**，也可以勾选一段连续的编号。每条 fMP4 轨道还要选中对应的初始化文件。没有清单时，扩展只知道浏览器请求过的片段，请核对数量，开头或结尾可能不完整。
+- 单个媒体文件可以点 **用浏览器保存**，由浏览器发起下载，登录信息不会交给网页解析插件。有的网站允许播放但没有提供可下载的文件。手动合并要求各片段的链接能直接访问，不会把登录请求头复制给其他片段。
+
+合并时保留原始画面和声音，不录屏、不转码。本地合并优先保存为 MP4，必要时使用 MKV。不支持受 DRM 保护的轨道。
+
+如果进度窗口显示 **需要验证**，点 **打开原网页** 查看网站提示，完成网站要求的步骤后可以点 **重试**。网站可能没有提供单独的验证页。在浏览器里登录不会让网页解析插件自动登录。
 
 桌面端发现适用于当前网页的已安装引擎时，扩展会提供用该插件解析本页的入口。
 点击后才会把网页链接交给所选插件。播放器旁的小胶囊在鼠标悬停或键盘聚焦时显示。

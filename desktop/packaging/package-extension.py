@@ -24,7 +24,7 @@ def package(output: Path, tag: str | None = None) -> Path:
             raise ValueError(f'Unpacked extension ID missing from {registration}')
     output.mkdir(parents=True, exist_ok=True)
     archive = output / f'OnesDM-Extension-Desktop-{version}-v{manifest["version"]}.zip'
-    files = {str(path.relative_to(extension)): path for path in sorted(extension.rglob('*')) if path.is_file()}
+    files = {path.relative_to(extension).as_posix(): path for path in sorted(extension.rglob('*')) if path.is_file()}
     files['INSTALL.md'] = repo / 'docs/extension-install.md'
     files['enable-dev-extension.ps1'] = repo / 'desktop/packaging/windows/enable-dev-extension.ps1'
     with zipfile.ZipFile(archive, 'w', compression=zipfile.ZIP_DEFLATED) as zipped:

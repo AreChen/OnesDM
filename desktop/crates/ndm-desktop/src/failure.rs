@@ -1,4 +1,27 @@
 use crate::preferences::Language;
+use ndm_core::{DownloadFailure, Task, TaskOptions, TaskState};
+
+/// Open only the user-provided web page, never a URL from plugin output.
+pub(crate) fn authentication_page(task: &Task) -> Option<String> {
+    if task.state != TaskState::Failed
+        || !matches!(task.options, TaskOptions::Plugin(_))
+        || DownloadFailure::from_stored_reason(task.error.as_deref()?)
+            != DownloadFailure::PluginAuthentication
+    {
+        return None;
+    }
+    web_page(&task.request.url)
+}
+
+pub(crate) fn web_page(value: &str) -> Option<String> {
+    let url = reqwest::Url::parse(value).ok()?;
+    (matches!(url.scheme(), "http" | "https")
+        && url.has_host()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && !value.chars().any(char::is_control))
+    .then(|| url.to_string())
+}
 
 pub(crate) fn description(code: &str, language: Language) -> &str {
     match code {
@@ -47,8 +70,8 @@ pub(crate) fn description(code: &str, language: Language) -> &str {
             "download plugin storage error",
         ),
         "download plugin authentication failed" => language.text(
-            "下载插件身份验证失败。",
-            "download plugin authentication failed",
+            "网站要求登录或验证，未提供单独的验证链接。可打开原网页查看提示，或在扩展中查找媒体。",
+            "Sign-in or verification required. No verification link was provided. Check the page or look for media in the extension.",
         ),
         "download plugin does not support this source" => language.text(
             "下载插件不支持此链接或文件。",
@@ -56,5 +79,64 @@ pub(crate) fn description(code: &str, language: Language) -> &str {
         ),
         "download plugin failed" => language.text("下载插件执行失败。", "download plugin failed"),
         _ => code,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_failed_plugin_login_can_offer_the_original_page() {
+        let original = "https://example.test/watch?v=123";
+        let mut task = Task {
+            cache_directory: None,
+            policy: Default::default(),
+            id: ndm_core::TaskId::new_v4(),
+            request: ndm_core::NewTask {
+                url: original.into(),
+                destination: ".".into(),
+                suggested_filename: None,
+                source_url: Some("https://other.test/".into()),
+                expected_size: None,
+                headers: Default::default(),
+            },
+            options: TaskOptions::Plugin(ndm_core::PluginOptions {
+                id: "page".into(),
+                values: Default::default(),
+                selection: None,
+            }),
+            state: TaskState::Failed,
+            engine_title: None,
+            output_path: None,
+            error: Some(DownloadFailure::Network.message().into()),
+            size_verified: None,
+            progress: None,
+        };
+        assert!(authentication_page(&task).is_none());
+        task.error = Some(DownloadFailure::PluginAuthentication.message().into());
+        assert_eq!(authentication_page(&task).as_deref(), Some(original));
+        task.state = TaskState::Running;
+        assert!(authentication_page(&task).is_none());
+        task.state = TaskState::Failed;
+        task.options = TaskOptions::AutoHttp;
+        assert!(authentication_page(&task).is_none());
+    }
+
+    #[test]
+    fn verification_only_opens_normal_web_pages() {
+        assert_eq!(
+            web_page("https://example.test/watch?v=123").as_deref(),
+            Some("https://example.test/watch?v=123")
+        );
+        for bad in [
+            "javascript:void(0)",
+            "file:///tmp/example",
+            "magnet:?xt=1",
+            "https://user@host/path",
+            "https://host/\npath",
+        ] {
+            assert!(web_page(bad).is_none());
+        }
     }
 }

@@ -37,11 +37,12 @@ main { overflow: auto; flex: 1; padding: 0 16px 14px; }
 .resource-name { display: flex; gap: 6px; align-items: center; min-width: 0; }
 .resource-name strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .resource-detail { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11px; color: var(--muted); }
-.resource-ops { display: flex; gap: 6px; align-items: center; }
+.resource-ops { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
 .resource-ops button { font-size: 11px; min-height: 24px; padding: 2px 7px; }
 .empty { text-align: center; padding: 32px 16px; color: var(--muted); font-size: 13px; }
 .more { display: block; margin: 10px auto 0; }
-footer { border-top: 1px solid var(--line); justify-content: space-between; }
+footer { border-top: 1px solid var(--line); justify-content: flex-end; flex-wrap: wrap; }
+#feedback { flex: 1 1 140px; }
 footer button { flex-shrink: 0; }
 @media (max-width: 390px) {
   main { padding-left: 10px; padding-right: 10px; }

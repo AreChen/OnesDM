@@ -36,6 +36,16 @@ function setup() {
   return {get,sent,saved,timers,expire:()=>{for(const [id,{fn}]of [...timers]){timers.delete(id);fn();}},fail:()=>fail=true,ready:()=>new Promise(resolve=>setImmediate(resolve))};
 }
 
+test('popup offers direct browser saving alongside the desktop action',async()=>{
+  const t=setup();await t.ready();
+  const row=t.get('mediaList').children[0];
+  await row.children[2].onclick();
+  assert.equal(t.sent.at(-1).action,'browserSave');
+  assert.equal(t.sent.at(-1).id,'media-1');
+  assert.equal(t.sent.at(-1).url,undefined);
+  assert.equal(row.children[2].disabled,false);
+});
+
 test('popup shows file size and actionable send failures while restoring its button',async()=>{
   const t=setup();await t.ready();
   const row=t.get('mediaList').children[0],button=row.children[1];

@@ -213,7 +213,7 @@ impl Desktop {
             Some(InstallWait::Confirmation)
         } else if self.deleting {
             Some(InstallWait::Deleting)
-        } else if self.inspecting_hls {
+        } else if self.media_probe.is_some() {
             Some(InstallWait::Media)
         } else {
             None

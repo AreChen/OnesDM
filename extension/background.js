@@ -1,6 +1,8 @@
 importScripts('rules.js', 'capture.js', 'handoff.js', 'i18n.js', 'media-ui.js');
 
 const mediaByTab = new Map();
+// DOM suggestions are short-lived and never persisted with request captures.
+const pageSources = new Map();
 const requests = new Map();
 const pendingApprovals = new Map();
 const tabEpochs = new Map();
@@ -54,6 +56,7 @@ function applyCaptureSettings(config) {
   captureEnabled = config?.backend === 'next' && config.enabled === true;
   mediaEnabled = config?.media === true;
   if (!captureEnabled && !mediaEnabled) clearCapturedRequests();
+  if (!mediaEnabled) pageSources.clear();
   if (!mediaEnabled && mediaByTab.size) { mediaByTab.clear(); scheduleMediaPersist(); }
 }
 
@@ -230,7 +233,12 @@ function allowResource(item, config) {
 function limitedMedia(entries) {
   let images = 0;
   let media = 0;
-  return entries.filter(({item}) => mediaKind(item) === 'image' ? images++ < 80 : media++ < 50);
+  let segments = 0;
+  return entries.filter(({item}) => {
+    if (mediaKind(item) === 'image') return images++ < 80;
+    if (isMediaSegment(item)) return segments++ < 256;
+    return media++ < 50;
+  });
 }
 
 async function browserContext(tabId, config, refresh) {
@@ -255,7 +263,8 @@ async function browserContext(tabId, config, refresh) {
       name: plugin.name,
       version: plugin.version,
     })) : [];
-  const context = {connected: response?.ok === true, desktopVersion: response?.desktop_version, plugins, pages};
+  const context = {connected: response?.ok === true, desktopVersion: response?.desktop_version,
+    mediaMerge: response?.ok === true && response.media_merge === true, plugins, pages};
   if (tabEpochs.get(tabId) === epoch) pageContexts.set(tabId, {url: page, context, expires: Date.now() + CONTEXT_TTL});
   return context;
 }
@@ -323,7 +332,8 @@ function browserTask(item, download, mediaCapture, originalUrl, config) {
   return {
     url:capture.url, source_url:sourceUrl, suggested_filename:filename || null,
     expected_size:isMediaManifest(item) ? null : expectedSize ?? null,
-    media_type:item.type || null,
+    media_type:isHls(item) && !isHls({type:item.type}) ? 'application/vnd.apple.mpegurl'
+      : isDash(item) && !isDash({type:item.type}) ? 'application/dash+xml' : item.type || null,
     headers:capture.headers,
   };
 }
@@ -394,12 +404,14 @@ function knownDownloadSize(value) {
 
 async function handleBrowserDownload(download, { signal, release } = {}) {
   try {
+    if (download.byExtensionId && download.byExtensionId === chrome.runtime.id) return;
     await captureReady;
     const config = await settings();
     if (signal?.aborted || config.enabled !== true) return;
     if (config.backend !== 'next' || config.captureMode === 'confirm' || config.transferPolicy !== 'immediate') release?.();
     const [current] = await chrome.downloads.search({id:download.id});
-    if (!current || current.state !== 'in_progress') return;
+    if (!current || current.state !== 'in_progress'
+        || (current.byExtensionId && current.byExtensionId === chrome.runtime.id)) return;
     const item = {
       url:current.finalUrl || download.finalUrl || download.url,
       pageUrl:current.referrer || download.referrer,
@@ -498,6 +510,7 @@ chrome.webRequest.onHeadersReceived.addListener(async details => {
     item.id=previous.find(same)?.item.id || item.id;
     const entries = previous.filter(entry => !same(entry) && !(isMediaManifest(item) && sameDocument(entry) && isMediaSegment(entry.item)));
     entries.unshift({item,capture,sequence,when:captured?.when ?? Date.now()});
+    entries.sort((a,b) => Number(isMediaManifest(b.item)) - Number(isMediaManifest(a.item)));
     mediaByTab.set(details.tabId, limitedMedia(entries));
     scheduleMediaPersist();
     notifyMedia(details.tabId);
@@ -518,9 +531,9 @@ function mediaSize(details, headers) {
   return Number.isSafeInteger(size) && size > 0 ? size : undefined;
 }
 chrome.tabs.onUpdated.addListener((id,change) => {
-  if (change.status === 'loading' || change.url) { pageContexts.delete(id);inlineDismissedTabs.delete(id);invalidatedMediaTabs.add(id);mediaByTab.delete(id); tabEpochs.set(id,(tabEpochs.get(id) || 0)+1);mediaDirty=true;persistMedia().catch(()=>{});notifyMedia(id); }
+  if (change.status === 'loading' || change.url) { pageContexts.delete(id);pageSources.delete(id);inlineDismissedTabs.delete(id);invalidatedMediaTabs.add(id);mediaByTab.delete(id); tabEpochs.set(id,(tabEpochs.get(id) || 0)+1);mediaDirty=true;persistMedia().catch(()=>{});notifyMedia(id); }
 });
-chrome.tabs.onRemoved.addListener(id => { pageContexts.delete(id);inlineDismissedTabs.delete(id);invalidatedMediaTabs.add(id);mediaByTab.delete(id); tabEpochs.set(id,(tabEpochs.get(id) || 0)+1);clearTimeout(mediaNotices.get(id));mediaNotices.delete(id);mediaDirty=true;persistMedia().catch(()=>{});notifyMedia(id); });
+chrome.tabs.onRemoved.addListener(id => { pageContexts.delete(id);pageSources.delete(id);inlineDismissedTabs.delete(id);invalidatedMediaTabs.add(id);mediaByTab.delete(id); tabEpochs.set(id,(tabEpochs.get(id) || 0)+1);clearTimeout(mediaNotices.get(id));mediaNotices.delete(id);mediaDirty=true;persistMedia().catch(()=>{});notifyMedia(id); });
 function resourceWindowTab(sender) {
   if (sender.id !== chrome.runtime.id || typeof sender.url !== 'string') return null;
   const prefix=chrome.runtime.getURL('media.html')+'?tab=';
@@ -530,6 +543,42 @@ function resourceWindowTab(sender) {
 }
 function mediaUi(sender) {
   return sender.id === chrome.runtime.id && (sender.url === chrome.runtime.getURL('popup.html') || resourceWindowTab(sender) !== null);
+}
+async function readPageSources(tabId, config) {
+  if (config.media !== true || config.backend !== 'next' || !chrome.tabs.sendMessage) return [];
+  const epoch = tabEpochs.get(tabId), revision = captureRevision;
+  const tab = await chrome.tabs.get(tabId).catch(() => null);
+  const page = reliablePage(tab?.url);
+  if (!page || tab.incognito || !allowResource({url:page, pageUrl:page}, config)) return [];
+  let response;
+  try {
+    response = await chrome.tabs.sendMessage(tabId, {action:'pageMediaSources'}, {frameId:0});
+  } catch { return []; }
+  if (tabEpochs.get(tabId) !== epoch || captureRevision !== revision || response?.page !== page ||
+      !Array.isArray(response.sources)) return [];
+  const previous = pageSources.get(tabId) || [];
+  const seen = new Set((mediaByTab.get(tabId) || []).map(({item}) => item.url));
+  const entries = [];
+  for (const candidate of response.sources.slice(0,32)) {
+    const item = declaredMedia(candidate?.url, candidate?.type, page);
+    if (!item || seen.has(item.url) || (page.startsWith('https:') && item.url.startsWith('http:'))) continue;
+    seen.add(item.url);
+    item.pageUrl = page;
+    item.frameId = 0;
+    if (!allowResource(item, config)) continue;
+    const old = previous.find(e => e.item.pageUrl === page && e.item.url === item.url && e.item.type === item.type);
+    item.id = old?.item.id || 'source-' + (++mediaSequence) + '-' + crypto.randomUUID();
+    entries.push({item, declared:true, when:Date.now()});
+  }
+  return entries;
+}
+async function refreshPageSources(tabId, config) {
+  const epoch = tabEpochs.get(tabId);
+  const revision = captureRevision;
+  const entries = await readPageSources(tabId, config);
+  if (tabEpochs.get(tabId) !== epoch || revision !== captureRevision) return;
+  if (entries.length) pageSources.set(tabId, entries);
+  else pageSources.delete(tabId);
 }
 function mediaTab(message,sender) {
   if (sender.id !== chrome.runtime.id) return null;
@@ -544,9 +593,57 @@ function mediaTab(message,sender) {
   return null;
 }
 function visibleMedia(tabId,sender,config) {
-  return (mediaByTab.get(tabId) || []).filter(({item}) => allowResource(item, config)
+  const captured = mediaByTab.get(tabId) || [];
+  let entries = captured;
+  if (mediaUi(sender) && config.backend === 'next' && pageSources.has(tabId)) {
+    const seen = new Set(captured.map(({item}) => item.url));
+    entries = captured.concat(pageSources.get(tabId).filter(entry => currentMedia(entry) && !seen.has(entry.item.url)));
+  }
+  return entries.filter(({item}) => allowResource(item, config)
     && (mediaUi(sender) || !sender.tab || (mediaKind(item) !== 'image' && item.frameId === (sender.frameId ?? 0)
       && (!item.documentId || !sender.documentId || item.documentId === sender.documentId))));
+}
+async function saveSelection(tabId, sender, config, message) {
+  if (tabId === null || !mediaUi(sender)) return {ok:false,error:'invalid_sender'};
+  const merge = message.action === 'merge';
+  const ids = merge ? message.ids : [message.id];
+  if (!Array.isArray(ids) || !ids.length || ids.length > 256 || new Set(ids).size !== ids.length
+      || ids.some(id => typeof id !== 'string')) return {ok:false,error:'media_unavailable'};
+  const epoch = tabEpochs.get(tabId);
+  if (merge) {
+    const context = await browserContext(tabId, config, false);
+    if (!context.connected) return {ok:false,error:'manager_unavailable'};
+    if (!context.mediaMerge) return {ok:false,error:'mergeUpdate'};
+  }
+  const tab = await chrome.tabs.get(tabId).catch(() => null);
+  config = await settings();
+  if (!tab || tab.incognito || !reliablePage(tab.url) || tabEpochs.get(tabId) !== epoch ||
+      (merge && config.backend !== 'next')) return {ok:false,error:'media_unavailable'};
+  const visible = new Map(visibleMedia(tabId, sender, config).map(entry => [entry.item.id, entry]));
+  const items = [];
+  for (const id of ids) {
+    const entry = visible.get(id);
+    if (!entry || entry.item.pageUrl !== tab.url || !currentMedia(entry)) return {ok:false,error:'capture_expired'};
+    if (!entry.declared && (!entry.capture || entry.capture.url !== entry.item.url || entry.capture.tabId !== tabId))
+      return {ok:false,error:'unsupported_request'};
+    items.push(entry.item);
+  }
+  if (!merge) {
+    if (!browserSaveable(items[0])) return {ok:false,error:'unsupported_request'};
+    try {
+      const id = await chrome.downloads.download({url:items[0].url, saveAs:false, conflictAction:'uniquify'});
+      if (Number.isInteger(id)) return {ok:true};
+    } catch {}
+    return {ok:false,error:'browserSaveFailed'};
+  }
+  const selection = mergeSelection(items);
+  if (!selection || JSON.stringify(selection).length > 512 * 1024) return {ok:false,error:'mergeInvalid'};
+  const name = Array.from((tab.title || '').replace(/[<>:"/\\|?*\u0000-\u001f\u007f]/g, '_')
+    .replace(/\.mp4$/i, '').trim()).slice(0, 120).join('') || 'video';
+  // Never pool captured headers across independently requested resources.
+  const ok = await handoff.send({url:selection.video[0], source_url:tab.url,
+    suggested_filename:name + '.mp4', browser_tracks:selection});
+  return {ok, error:ok ? undefined : 'manager_unavailable'};
 }
 async function openMediaWindow(tabId) {
   if (mediaOpenings.has(tabId)) return mediaOpenings.get(tabId);
@@ -581,10 +678,19 @@ chrome.runtime.onMessage.addListener((message,sender,reply) => {
       if (tabId === null || !mediaUi(sender)) return {ok:false,error:'invalid_sender'};
       return openMediaWindow(tabId);
     }
-    if ((message.action === 'media' || message.action === 'send') && tabId !== null) {
+    if (['media','send','merge','browserSave'].includes(message.action) && tabId !== null) {
       await mediaReady;
       await persistMedia();
       config = await settings();
+      const declared = id => typeof id === 'string' && id.startsWith('source-');
+      if (mediaUi(sender) && ((message.action === 'media' && message.scanPage === true) ||
+          declared(message.id) || (Array.isArray(message.ids) && message.ids.some(declared)))) {
+        await refreshPageSources(tabId, config);
+        config = await settings();
+      }
+    }
+    if (message.action === 'merge' || message.action === 'browserSave') {
+      return saveSelection(tabId, sender, config, message);
     }
     if (message.action === 'media') {
       if (tabId === null) return {ok:false,error:'invalid_sender'};
@@ -613,6 +719,11 @@ chrome.runtime.onMessage.addListener((message,sender,reply) => {
       }
       const entry = visibleMedia(tabId,sender,config).find(entry => message.id ? entry.item.id === message.id : entry.item.url === message.item?.url);
       if (!entry || ((config.blockedDomains || []).length && !reliablePage(entry.item.pageUrl))) return {ok:false,error:'media_unavailable'};
+      if (entry.declared) {
+        const item = entry.item;
+        const ok = await handoff.send({url:item.url, source_url:item.pageUrl, media_type:item.type || null});
+        return {ok,error:ok ? undefined : 'manager_unavailable'};
+      }
       if (!entry.capture) return {ok:false,error:'unsupported_request'};
       if (!currentMedia(entry)) return {ok:false,error:'capture_expired'};
       if (config.backend !== 'next') { const ok=await sendLegacy(entry.item,entry.capture); return {ok,error:ok?undefined:'manager_unavailable'}; }

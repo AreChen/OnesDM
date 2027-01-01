@@ -257,6 +257,33 @@
   "showMore": {
     "message": "Mostrar mais"
   },
+  "downloadStream": {
+    "message": "Baixar e unir"
+  },
+  "mergeDetected": {
+    "message": "Unir partes detectadas"
+  },
+  "mergePartial": {
+    "message": "Só serão unidas as partes listadas. Para baixar o vídeo completo, use a lista de reprodução se estiver disponível."
+  },
+  "mergeSelected": {
+    "message": "Unir seleção"
+  },
+  "mergeInvalid": {
+    "message": "Escolha uma faixa de vídeo e uma de áudio ou segmentos consecutivos. Para fMP4, inclua o arquivo de inicialização."
+  },
+  "mergeUpdate": {
+    "message": "Atualize o aplicativo OnesDM para computador para unir a seleção."
+  },
+  "browserSave": {
+    "message": "Salvar pelo navegador"
+  },
+  "browserStarted": {
+    "message": "O navegador iniciou o download."
+  },
+  "browserSaveFailed": {
+    "message": "O navegador não conseguiu iniciar o download."
+  },
   "mediaDownloader": {
     "message": "Baixador de mídia"
   }

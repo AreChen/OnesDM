@@ -257,6 +257,33 @@
   "showMore": {
     "message": "Show more"
   },
+  "downloadStream": {
+    "message": "Download & merge"
+  },
+  "mergeDetected": {
+    "message": "Merge detected parts"
+  },
+  "mergePartial": {
+    "message": "Only the listed parts will be joined. Use a playlist for the full video if one is available."
+  },
+  "mergeSelected": {
+    "message": "Merge selected"
+  },
+  "mergeInvalid": {
+    "message": "Select one video and one audio track, or consecutive segments with their initialization file for fMP4."
+  },
+  "mergeUpdate": {
+    "message": "Update the OnesDM desktop app to merge selected resources."
+  },
+  "browserSave": {
+    "message": "Save in browser"
+  },
+  "browserStarted": {
+    "message": "Browser download started."
+  },
+  "browserSaveFailed": {
+    "message": "The browser could not start the download."
+  },
   "mediaDownloader": {
     "message": "Media Downloader"
   }

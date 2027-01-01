@@ -36,7 +36,7 @@ function setup({capture=true,method='GET',url='https://files.test/file.zip',fina
       erase:async()=>calls.push('erase')},
     webRequest:{onBeforeSendHeaders:{addListener:f=>listeners.headers=f},onHeadersReceived:{addListener:f=>listeners.media=f}},
     tabs:{onUpdated:{addListener(){}},onRemoved:{addListener(){}},get:async()=>({url:referrer})},
-    runtime:{onInstalled:{addListener:f=>listeners.installed=f},onMessage:{addListener(){}},
+    runtime:{id:'extension',onInstalled:{addListener:f=>listeners.installed=f},onMessage:{addListener(){}},
       sendNativeMessage:async (name,message)=>{
         nativeAttempts.push([name,message.type]);
         if (name==='com.onesdm.host' && nativeError) throw new Error(nativeError);
@@ -52,7 +52,7 @@ function setup({capture=true,method='GET',url='https://files.test/file.zip',fina
   };
   const ctx={chrome,URL,AbortController,AbortSignal,crypto:{randomUUID:()=> '00000000-0000-4000-8000-000000000001'},setTimeout:scheduleTimeout,clearTimeout,console,fetch:async()=>({ok:true,headers:{get:()=>null}}),importScripts(...files){for(const file of files)vm.runInContext(fs.readFileSync('extension/'+file,'utf8'),ctx)}};
   vm.createContext(ctx);vm.runInContext(fs.readFileSync('extension/background.js','utf8'),ctx);
-  const download=()=>listeners.download({id:5,url,finalUrl,referrer,totalBytes:initialSize,mime});
+  const download=(extra={})=>listeners.download({id:5,url,finalUrl,referrer,totalBytes:initialSize,mime,...extra});
   const determineFilename=suggest=>listeners.determineFilename({id:5,url,finalUrl,referrer,totalBytes:initialSize,mime,filename:'browser-name.zip'},suggest);
   const ready=()=>vm.runInContext('captureReady',ctx);
   const request=(details={})=>listeners.headers({requestId:'abc',method,url,tabId:1,requestHeaders:[{name:'Cookie',value:'session=private'}],...details});
@@ -98,6 +98,14 @@ async function beginFilenameDetermination(options) {
   await flushEvents();
   return t;
 }
+
+test('explicit browser saves from this extension cannot be taken over again',async()=>{
+  const t=setup();
+  await t.ready();
+  t.request();
+  await t.download({byExtensionId:'extension'});
+  assert.deepEqual(t.calls,[]);
+});
 
 test('browser waits for prepare and cancel before deciding whether to show its save dialog',async()=>{
   const prepare=pendingReply();
